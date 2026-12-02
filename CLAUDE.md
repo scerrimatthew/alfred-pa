@@ -19,7 +19,7 @@ Models are matched to task difficulty — premium models only where judgment qua
 |---|---|---|
 | Personal email triage | Haiku 4.5 | High volume (every inbox email), rubric-driven classification |
 | `/joke` | Haiku 4.5 | It's a joke |
-| School email summarize | Sonnet 4.5 | Date math on weekly plans; errors mean missed school events |
+| School email summarize | Sonnet 4.6 (4.5 retired) | Date math on weekly plans; errors mean missed school events |
 | Evening/personal digests, school chat Q&A | Sonnet 4.6 | Reformatting already-summarized data / answering from provided context |
 | Personal chat Q&A (tool loop) | Sonnet 4.6 | Tool orchestration; system+tools prefix is prompt-cached across loop iterations |
 | AI-news midday flash check | Sonnet 5 | Runs daily, almost always "nothing urgent"; a miss waits for the evening digest |

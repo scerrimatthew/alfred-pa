@@ -47,7 +47,7 @@ public class ClaudeSummarizerService : ISummarizerService
 
         var parameters = new MessageParameters
         {
-            Model = Anthropic.SDK.Constants.AnthropicModels.Claude45Sonnet,
+            Model = Anthropic.SDK.Constants.AnthropicModels.Claude46Sonnet,
             MaxTokens = 8192,
             Messages = [new Message(RoleType.User, prompt)]
         };
