@@ -162,6 +162,11 @@ public class TelegramWebhookFunction
                     | System.Text.RegularExpressions.RegexOptions.Singleline);
             if (isPersonalChat && newsMatch.Success)
             {
+                if (!_options.AiNewsEnabled)
+                {
+                    await _notificationService.SendMessageAsync(chatId, "AI news is switched off.");
+                    return req.CreateResponse(System.Net.HttpStatusCode.OK);
+                }
                 await HandleNewsCommandAsync(chatId, newsMatch.Groups["topic"].Value.Trim());
                 return req.CreateResponse(System.Net.HttpStatusCode.OK);
             }
@@ -174,6 +179,11 @@ public class TelegramWebhookFunction
                     | System.Text.RegularExpressions.RegexOptions.Singleline);
             if (isPersonalChat && etfMatch.Success)
             {
+                if (!_options.EtfReportEnabled)
+                {
+                    await _notificationService.SendMessageAsync(chatId, "The ETF report is switched off.");
+                    return req.CreateResponse(System.Net.HttpStatusCode.OK);
+                }
                 await HandleEtfCommandAsync(chatId, etfMatch.Groups["symbols"].Value.Trim());
                 return req.CreateResponse(System.Net.HttpStatusCode.OK);
             }
@@ -552,7 +562,7 @@ public class TelegramWebhookFunction
 
         await _notificationService.SendMessageAsync(chatId,
             $"Backfill started — I'll quietly work through the last <b>{days} days</b> of inbox email in batches "
-            + "(roughly every 15 minutes), categorizing, labeling, and picking up future deadlines. "
+            + "(roughly every 30 minutes), categorizing, labeling, and picking up future deadlines. "
             + "No notifications along the way; I'll message you once when it's done. "
             + "Anything already processed is skipped automatically.");
     }

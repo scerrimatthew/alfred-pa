@@ -94,7 +94,7 @@ public class ClaudeSummarizerApiTests
         var request = _http.Requests.Single();
         Assert.Equal("https://api.anthropic.com/v1/messages", request.Uri.GetLeftPart(UriPartial.Path));
         var body = RequestBody();
-        Assert.Equal(Anthropic.SDK.Constants.AnthropicModels.Claude45Sonnet, body.GetProperty("model").GetString());
+        Assert.Equal(Anthropic.SDK.Constants.AnthropicModels.Claude46Sonnet, body.GetProperty("model").GetString());
         Assert.Equal(8192, body.GetProperty("max_tokens").GetInt32());
 
         var prompt = RequestUserText();

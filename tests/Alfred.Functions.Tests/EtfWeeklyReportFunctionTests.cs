@@ -43,6 +43,7 @@ public class EtfWeeklyReportFunctionTests
         {
             o.EtfReportEnabled = true; // default is off; these tests exercise the enabled timer
             o.PersonalTelegramChatId = "777";
+            o.EtfReportEnabled = true; // off by default in production
             mutate?.Invoke(o);
         }), NullLogger<EtfWeeklyReportFunction>.Instance);
 
