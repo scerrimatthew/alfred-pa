@@ -304,6 +304,22 @@ public class InMemoryStateService : IStateService
         return Task.CompletedTask;
     }
 
+    private NewsRequestStateEntity? _portalScanRequest;
+
+    public Task<NewsRequestStateEntity?> GetPortalScanRequestAsync() => Task.FromResult(_portalScanRequest);
+
+    public Task SavePortalScanRequestAsync(NewsRequestStateEntity entity)
+    {
+        _portalScanRequest = entity;
+        return Task.CompletedTask;
+    }
+
+    public Task ClearPortalScanRequestAsync()
+    {
+        _portalScanRequest = null;
+        return Task.CompletedTask;
+    }
+
     private readonly Dictionary<string, EtfHoldingEntity> _etfHoldings = new();
     private bool _etfNudgeSent;
 

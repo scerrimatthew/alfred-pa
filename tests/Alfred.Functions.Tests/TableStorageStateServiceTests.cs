@@ -1241,6 +1241,57 @@ public class TableStorageStateServiceTests
     }
 
     [Fact]
+    public async Task PortalScanRequest_SaveGetClearRoundTrip_OnItsOwnRowKey()
+    {
+        Assert.Null(await _service.GetPortalScanRequestAsync());
+
+        var requestedAt = DateTimeOffset.UtcNow;
+        await _service.SavePortalScanRequestAsync(new NewsRequestStateEntity { RequestedAt = requestedAt });
+
+        var loaded = await _service.GetPortalScanRequestAsync();
+        Assert.NotNull(loaded);
+        Assert.Equal(requestedAt, loaded.RequestedAt);
+        var row = Assert.Single(_newsRequests);
+        Assert.Equal(("personal", "portal-scan"), (row.PartitionKey, row.RowKey));
+
+        await _service.ClearPortalScanRequestAsync();
+        Assert.Null(await _service.GetPortalScanRequestAsync());
+        Assert.Empty(_newsRequests);
+    }
+
+    [Fact]
+    public async Task ClearPortalScanRequest_WithoutAMarker_IsANoOp()
+    {
+        await _service.ClearPortalScanRequestAsync();
+
+        Assert.Empty(_newsRequests);
+    }
+
+    [Fact]
+    public async Task PortalScanRequest_IsIndependentOfTheNewsAndEtfMarkers()
+    {
+        var newsAt = DateTimeOffset.UtcNow.AddMinutes(-3);
+        var etfAt = DateTimeOffset.UtcNow.AddMinutes(-2);
+        await _service.SaveNewsRequestAsync(new NewsRequestStateEntity { RequestedAt = newsAt, Topic = "EU AI Act" });
+        await _service.SaveEtfRequestAsync(new NewsRequestStateEntity { RequestedAt = etfAt });
+        await _service.SavePortalScanRequestAsync(new NewsRequestStateEntity { RequestedAt = DateTimeOffset.UtcNow });
+
+        Assert.Equal(3, _newsRequests.Count);
+
+        await _service.ClearPortalScanRequestAsync();
+
+        Assert.Null(await _service.GetPortalScanRequestAsync());
+        Assert.Equal(newsAt, (await _service.GetNewsRequestAsync())!.RequestedAt);
+        Assert.Equal(etfAt, (await _service.GetEtfRequestAsync())!.RequestedAt);
+
+        // …and clearing the others leaves a running portal scan's marker in place
+        await _service.SavePortalScanRequestAsync(new NewsRequestStateEntity { RequestedAt = DateTimeOffset.UtcNow });
+        await _service.ClearNewsRequestAsync();
+        await _service.ClearEtfRequestAsync();
+        Assert.NotNull(await _service.GetPortalScanRequestAsync());
+    }
+
+    [Fact]
     public async Task EtfAndNewsRequests_AreIndependentMarkers()
     {
         // A research sweep for one must never look in flight — or be cleared — by the other

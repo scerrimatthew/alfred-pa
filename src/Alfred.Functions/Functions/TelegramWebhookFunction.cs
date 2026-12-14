@@ -33,6 +33,9 @@ public class TelegramWebhookFunction
     private readonly AlfredOptions _options;
     private readonly ILogger<TelegramWebhookFunction> _logger;
 
+    // Runs /portal-scan; optional so a host without the portal wired still builds the webhook
+    private readonly PortalMonitorFunction? _portalMonitor;
+
     public TelegramWebhookFunction(
         IStateService stateService,
         ICalendarService calendarService,
@@ -43,8 +46,10 @@ public class TelegramWebhookFunction
         IEtfResearchService etfResearch,
         IAnthropicCostService costService,
         IOptions<AlfredOptions> options,
-        ILogger<TelegramWebhookFunction> logger)
+        ILogger<TelegramWebhookFunction> logger,
+        PortalMonitorFunction? portalMonitor = null)
     {
+        _portalMonitor = portalMonitor;
         _stateService = stateService;
         _calendarService = calendarService;
         _summarizerService = summarizerService;
@@ -161,6 +166,15 @@ public class TelegramWebhookFunction
             if (isPersonalChat && rescanMatch.Success)
             {
                 await HandleSchoolRescanCommandAsync(chatId, rescanMatch.Groups["arg"].Value.Trim());
+                return req.CreateResponse(System.Net.HttpStatusCode.OK);
+            }
+
+            // "/portal-scan" (or "/portal_scan"): read the MySchool portal now
+            if (isPersonalChat && System.Text.RegularExpressions.Regex.IsMatch(
+                    question.TrimStart(), @"^/portal[-_]scan(?:@\S+)?\s*$",
+                    System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+            {
+                await HandlePortalScanCommandAsync(chatId);
                 return req.CreateResponse(System.Net.HttpStatusCode.OK);
             }
 
@@ -589,6 +603,30 @@ public class TelegramWebhookFunction
     // their mappings so they can be recreated, then starts a quiet sweep that re-reads this
     // school year's school emails under the current year-group prompt and rebuilds the
     // upcoming events, in batches on each EmailMonitor run.
+    // "/portal-scan": the hourly MySchool portal check, run now. Takes up to a few minutes
+    // (each new entry is summarized); the scan's own marker stops it overlapping the timer
+    private async Task HandlePortalScanCommandAsync(long chatId)
+    {
+        if (_portalMonitor is null)
+        {
+            await _notificationService.SendMessageAsync(chatId, "The MySchool portal check isn't available in this deployment.");
+            return;
+        }
+
+        await _notificationService.SendMessageAsync(chatId, "🔎 Checking MySchool now — new diary entries take a few minutes to read.");
+        string result;
+        try
+        {
+            result = await _portalMonitor.ScanAsync(manual: true);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "/portal-scan failed");
+            result = "⚠️ The portal check crashed — details are in the logs. Try again in a few minutes.";
+        }
+        await _notificationService.SendMessageAsync(chatId, result);
+    }
+
     private async Task HandleSchoolRescanCommandAsync(long chatId, string argument)
     {
         var maltaTz = TimeZoneInfo.FindSystemTimeZoneById("Europe/Malta");

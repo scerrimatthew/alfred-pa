@@ -1441,4 +1441,301 @@ public class PortalMonitorFunctionTests
 
         await _notifications.DidNotReceiveWithAnyArgs().SendErrorAsync(default!);
     }
+
+    // ---------- /portal-scan: in-flight marker ----------
+
+    // A one-row marker store: Save writes it, Get reads it, Clear removes it
+    private NewsRequestStateEntity? _scanMarker;
+    private int _markerClears;
+
+    private void UseMarkerStore()
+    {
+        _state.GetPortalScanRequestAsync().Returns(_ => _scanMarker);
+        _state.When(s => s.SavePortalScanRequestAsync(Arg.Any<NewsRequestStateEntity>())).Do(ci => _scanMarker = ci.Arg<NewsRequestStateEntity>());
+        _state.When(s => s.ClearPortalScanRequestAsync()).Do(_ => { _scanMarker = null; _markerClears++; });
+    }
+
+    [Fact]
+    public async Task Scan_NotConfigured_ReturnsSetupGuidanceWithoutAMarker()
+    {
+        var result = await CreateFunction(mutate: o => o.Password = "").ScanAsync(manual: true);
+
+        Assert.StartsWith("The MySchool login isn't configured", result);
+        await _state.DidNotReceiveWithAnyArgs().SavePortalScanRequestAsync(default!);
+        await _portal.DidNotReceiveWithAnyArgs().FetchEntriesAsync(default);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Scan_AnotherScanInFlight_ReturnsWithoutTouchingThePortal(bool manual)
+    {
+        UseMarkerStore();
+        _scanMarker = new NewsRequestStateEntity { RequestedAt = Now.AddMinutes(-5) };
+        GivenEntries(Entry("1", "1/10/2026"));
+
+        var result = await CreateFunction().ScanAsync(manual);
+
+        Assert.Equal("A portal scan is already running (started about 5 min ago) — try again in a few minutes.", result);
+        await _portal.DidNotReceiveWithAnyArgs().FetchEntriesAsync(default);
+        await _state.DidNotReceiveWithAnyArgs().SavePortalScanRequestAsync(default!);
+        Assert.Equal(0, _markerClears); // someone else's marker is left alone
+    }
+
+    [Fact]
+    public async Task Scan_InFlightJustStarted_SaysAtLeastOneMinute()
+    {
+        UseMarkerStore();
+        _scanMarker = new NewsRequestStateEntity { RequestedAt = Now.AddSeconds(-10) };
+
+        var result = await CreateFunction().ScanAsync(manual: true);
+
+        Assert.Contains("(started about 1 min ago)", result);
+    }
+
+    [Fact]
+    public async Task Scan_StaleMarker_IsIgnoredAndReplaced()
+    {
+        UseMarkerStore();
+        Assert.Equal(TimeSpan.FromMinutes(10), PortalMonitorFunction.ScanInFlightWindow);
+        _scanMarker = new NewsRequestStateEntity { RequestedAt = Now.AddMinutes(-10) }; // exactly at the window: stale
+        GivenEntries(Entry("1", "1/10/2026"));
+        NewsRequestStateEntity? saved = null;
+        _state.When(s => s.SavePortalScanRequestAsync(Arg.Any<NewsRequestStateEntity>())).Do(ci => saved = ci.Arg<NewsRequestStateEntity>());
+
+        await CreateFunction().ScanAsync(manual: true);
+
+        await _portal.Received(1).FetchEntriesAsync(Arg.Any<CancellationToken>());
+        Assert.Equal(Now, saved!.RequestedAt);
+        Assert.Null(_scanMarker); // and cleared again at the end
+    }
+
+    [Fact]
+    public async Task TimerRun_TakesAndReleasesTheMarker()
+    {
+        UseMarkerStore();
+        GivenEntries(Entry("1", "1/10/2026"));
+        NewsRequestStateEntity? duringFetch = null;
+        _portal.When(p => p.FetchEntriesAsync(Arg.Any<CancellationToken>())).Do(_ => duringFetch = _scanMarker);
+
+        await Run(CreateFunction());
+
+        Assert.Equal(Now, duringFetch!.RequestedAt); // held while the portal is read
+        Assert.Equal(1, _markerClears);
+        Assert.Null(_scanMarker);
+    }
+
+    [Fact]
+    public async Task Scan_MarkerTakenOverByAnotherScan_IsNotCleared()
+    {
+        UseMarkerStore();
+        GivenEntries(Entry("1", "1/10/2026"));
+        // While this scan runs, a newer one (e.g. after this one's marker looked stale) takes over
+        _portal.When(p => p.FetchEntriesAsync(Arg.Any<CancellationToken>()))
+            .Do(_ => _scanMarker = new NewsRequestStateEntity { RequestedAt = Now.AddSeconds(2) });
+
+        await CreateFunction().ScanAsync(manual: true);
+
+        Assert.Equal(0, _markerClears);
+        Assert.Equal(Now.AddSeconds(2), _scanMarker!.RequestedAt);
+    }
+
+    [Fact]
+    public async Task Scan_MarkerClearFailure_IsSwallowed()
+    {
+        UseMarkerStore();
+        GivenEntries(Entry("1", "1/10/2026"));
+        _state.ClearPortalScanRequestAsync().ThrowsAsync(new TimeoutException("tables down"));
+
+        var result = await CreateFunction().ScanAsync(manual: true);
+
+        Assert.StartsWith("📚 <b>MySchool portal checked</b>", result);
+    }
+
+    [Fact]
+    public async Task Scan_CrashMidRun_StillReleasesTheMarker()
+    {
+        UseMarkerStore();
+        _state.GetPortalStateAsync().ThrowsAsync(new TimeoutException("tables down"));
+
+        await Assert.ThrowsAsync<TimeoutException>(() => CreateFunction().ScanAsync(manual: true));
+
+        Assert.Equal(1, _markerClears);
+    }
+
+    // ---------- /portal-scan: manual mode ----------
+
+    [Fact]
+    public async Task ManualScan_RunsDuringTheSummerBreak()
+    {
+        GivenEntries();
+
+        var result = await CreateFunction(
+            now: new DateTimeOffset(2026, 8, 3, 9, 20, 0, TimeSpan.Zero),
+            alfred: o => { o.SummerBreakStart = "07-01"; o.SummerBreakEnd = "09-20"; }).ScanAsync(manual: true);
+
+        await _portal.Received(1).FetchEntriesAsync(Arg.Any<CancellationToken>());
+        Assert.StartsWith("📚 <b>MySchool portal checked</b>", result);
+    }
+
+    [Fact]
+    public async Task ManualScan_IgnoresTheSignInBackOff()
+    {
+        _portalState!.SignInFailedAt = Now.AddHours(-3);
+        GivenEntries(Entry("1", "1/10/2026"));
+
+        await CreateFunction(now: Now).ScanAsync(manual: true);
+
+        await _portal.Received(1).FetchEntriesAsync(Arg.Any<CancellationToken>());
+        Assert.Null(Assert.Single(_saves).SignInFailedAt); // a working login clears the back-off
+    }
+
+    [Fact]
+    public async Task ManualScan_SignInFailure_RecordsItAndRepliesInsteadOfPinging()
+    {
+        GivenFetchThrows(new PortalSignInException("MySchool sign-in failed <check> & retry."));
+
+        var result = await CreateFunction(now: PingHour).ScanAsync(manual: true);
+
+        Assert.Equal(
+            "⚠️ MySchool sign-in failed &lt;check&gt; &amp; retry. The hourly check will now retry once a day (07:20 UTC) — send /portal-scan once the login is fixed.",
+            result);
+        Assert.Equal(PingHour, Assert.Single(_saves).SignInFailedAt);
+        await _notifications.DidNotReceiveWithAnyArgs().SendErrorAsync(default!);
+    }
+
+    [Fact]
+    public async Task ManualScan_OtherFetchError_RepliesWithoutPingOrSetupBookkeeping()
+    {
+        _portalState = new PortalStateEntity(); // setup: a timer run would ping and record it
+        GivenFetchThrows(new HttpRequestException("portal <502>"));
+
+        var result = await CreateFunction(now: Now).ScanAsync(manual: true);
+
+        Assert.Equal("⚠️ MySchool portal check failed: portal &lt;502&gt;", result);
+        await _notifications.DidNotReceiveWithAnyArgs().SendErrorAsync(default!);
+        Assert.Empty(_saves);
+    }
+
+    [Fact]
+    public async Task ManualScan_FirstConnection_RecordsItButSendsNoSeparateNote()
+    {
+        _portalState = new PortalStateEntity();
+        GivenEntries(Entry("1", "1/10/2026"));
+
+        var result = await CreateFunction(alfred: o => o.PersonalTelegramChatId = "777").ScanAsync(manual: true);
+
+        await _notifications.DidNotReceiveWithAnyArgs().SendAlertAsync(default!);
+        await _notifications.DidNotReceiveWithAnyArgs().SendPersonalAlertAsync(default!, default);
+        Assert.Equal(Now, Assert.Single(_saves).ConnectedNotifiedAt);
+        Assert.StartsWith("📚 <b>MySchool portal checked</b>", result);
+    }
+
+    [Fact]
+    public async Task ManualScan_NothingNew_SaysSo()
+    {
+        GivenEntries(Entry("1", "1/10/2026"), Entry("2", "2/10/2026"));
+        _state.IsEmailProcessedAsync(Arg.Any<string>()).Returns(true);
+
+        var result = await CreateFunction().ScanAsync(manual: true);
+
+        Assert.Equal("📚 <b>MySchool portal checked</b>\n\n2 diary entries across 1 course; nothing new.", result);
+    }
+
+    [Fact]
+    public async Task ManualScan_AllFiled_ReportsTheCountWithAFullStop()
+    {
+        GivenEntries(Entry("1", "1/10/2026"));
+
+        var result = await CreateFunction().ScanAsync(manual: true);
+
+        Assert.Equal("📚 <b>MySchool portal checked</b>\n\n1 diary entry across 1 course; 1 new to file. Filed 1 now.", result);
+    }
+
+    [Fact]
+    public async Task ManualScan_ReportsAlertsAndWhatTheCapLeft()
+    {
+        var art = new PortalCourse("8002", "Art Year 2 Roses");
+        GivenEntries(Entry("1001", "14/12/2026"), Entry("2", "2/10/2026", art), Entry("3", "3/10/2026"));
+        _summarizer.SummarizeEmailAsync(Arg.Is<SchoolEmail>(e => e.MessageId == "portal-1001"))
+            .Returns(Digest("Bring a towel", requiresImmediateAlert: true));
+
+        var result = await CreateFunction(mutate: o => o.MaxEntriesPerRun = 2).ScanAsync(manual: true);
+
+        Assert.StartsWith(
+            "📚 <b>MySchool portal checked</b>\n\n3 diary entries across 2 courses; 3 new to file. Filed 2 now (1 alert sent to the school chat); 1 still to go — ",
+            result);
+        // The entry alert itself still goes out as usual
+        await _notifications.Received(1).SendAlertAsync(Arg.Is<string>(m => m.StartsWith("Bring a towel")));
+    }
+
+    [Fact]
+    public async Task ManualScan_PluralAlerts()
+    {
+        GivenEntries(Entry("1001", "14/12/2026"), Entry("1002", "13/12/2026"));
+        _summarizer.SummarizeEmailAsync(Arg.Any<SchoolEmail>()).Returns(Digest("Urgent", requiresImmediateAlert: true));
+
+        var result = await CreateFunction().ScanAsync(manual: true);
+
+        Assert.Contains("Filed 2 now (2 alerts sent to the school chat).", result);
+    }
+
+    [Fact]
+    public async Task ManualScan_SomeFailures_AreReportedInTheReplyNotPinged()
+    {
+        GivenEntries(Entry("1", "1/10/2026"), Entry("2", "2/10/2026"));
+        GivenContentFails("1");
+
+        var result = await CreateFunction(now: PingHour).ScanAsync(manual: true);
+
+        Assert.EndsWith("Filed 1 now; 1 still to go — the hourly check carries on, or send /portal-scan again.\n\n⚠️ 1 entry failed; I'll retry them.", result);
+        await _notifications.DidNotReceiveWithAnyArgs().SendErrorAsync(default!);
+        Assert.Equal("1=1", Assert.Single(_saves).FailureCounts);
+    }
+
+    [Fact]
+    public async Task ManualScan_Outage_IsReportedAsSuch()
+    {
+        GivenEntries(Entry("1", "1/10/2026"), Entry("2", "2/10/2026"));
+        GivenContentFails("1", "2");
+
+        var result = await CreateFunction(now: PingHour).ScanAsync(manual: true);
+
+        Assert.Contains("Filed 0 now; 2 still to go", result);
+        Assert.EndsWith("\n\n⚠️ All 2 entries I tried failed — likely an outage (Claude API, portal or storage).", result);
+        await _notifications.DidNotReceiveWithAnyArgs().SendErrorAsync(default!);
+    }
+
+    [Fact]
+    public async Task ManualScan_GiveUps_AreListedHtmlEncodedInTheReply()
+    {
+        _portalState!.FailureCounts = "1=2";
+        GivenEntries(Entry("1", "<b>Notes</b> & sheets 1/10/2026"), Entry("2", "2/10/2026"));
+        GivenContentFails("1");
+
+        var result = await CreateFunction().ScanAsync(manual: true);
+
+        // The given-up entry isn't also promised a retry
+        Assert.DoesNotContain("I'll retry", result);
+        Assert.EndsWith(
+            "still to go — the hourly check carries on, or send /portal-scan again.\n\nGave up on these after 3 tries — check them on the portal:\n• Diary Year 2 Roses: &lt;b&gt;Notes&lt;/b&gt; &amp; sheets 1/10/2026",
+            result);
+        await _notifications.DidNotReceiveWithAnyArgs().SendErrorAsync(default!);
+    }
+
+    [Fact]
+    public async Task ManualScan_GiveUpAndPlainFailure_ReportsEachOnce()
+    {
+        _portalState!.FailureCounts = "1=2";
+        GivenEntries(Entry("1", "1/10/2026"), Entry("2", "2/10/2026"), Entry("3", "3/10/2026"));
+        GivenContentFails("1", "2"); // 3 succeeds, so this isn't an outage
+
+        var result = await CreateFunction().ScanAsync(manual: true);
+
+        Assert.EndsWith(
+            "\n\n⚠️ 1 entry failed; I'll retry them.\n\nGave up on these after 3 tries — check them on the portal:\n• Diary Year 2 Roses: 1/10/2026",
+            result);
+        Assert.DoesNotContain("2/10/2026", result); // the retried entry isn't in the give-up list
+        Assert.Equal("2=1", Assert.Single(_saves).FailureCounts);
+    }
 }

@@ -39,6 +39,8 @@ var host = new HostBuilder()
         services.AddSingleton<INotificationService, TelegramNotificationService>();
         // Transient: each instance is one signed-in portal session with its own cookie jar
         services.AddTransient<IMySchoolPortalService, MySchoolPortalService>();
+        // Resolved by the webhook for /portal-scan
+        services.AddTransient<Alfred.Functions.Functions.PortalMonitorFunction>();
     })
     .Build();
 

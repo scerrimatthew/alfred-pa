@@ -59,6 +59,11 @@ public interface IStateService
     Task<NewsRequestStateEntity?> GetEtfRequestAsync();
     Task SaveEtfRequestAsync(NewsRequestStateEntity entity);
     Task ClearEtfRequestAsync();
+
+    // In-flight marker shared by the PortalMonitor timer and /portal-scan
+    Task<NewsRequestStateEntity?> GetPortalScanRequestAsync();
+    Task SavePortalScanRequestAsync(NewsRequestStateEntity entity);
+    Task ClearPortalScanRequestAsync();
     Task<bool> TryClaimUpdateAsync(long updateId);
     Task<List<ProcessedEmailEntity>> GetEmailsSinceAsync(DateTimeOffset since);
     Task<List<ProcessedEmailEntity>> GetPersonalEmailsSinceAsync(DateTimeOffset since);

@@ -62,22 +62,65 @@ public class PortalMonitorFunction
     }
 
     [Function("PortalMonitor")]
-    public async Task Run([TimerTrigger("0 20 5-20 * * *")] TimerInfo timerInfo)
+    public async Task Run([TimerTrigger("0 20 5-20 * * *")] TimerInfo timerInfo) => await ScanAsync(manual: false);
+
+    // A scan marker younger than this means a scan (timer or /portal-scan) is still going
+    internal static readonly TimeSpan ScanInFlightWindow = TimeSpan.FromMinutes(10);
+
+    // One portal scan. The timer runs it hourly; /portal-scan runs it on demand (manual),
+    // which ignores the summer break and the sign-in back-off (he's just fixed something or
+    // wants it now) and reports through its return value instead of error pings. Returns a
+    // Telegram-ready summary of what happened.
+    internal async Task<string> ScanAsync(bool manual)
     {
         if (!_options.IsConfigured)
         {
             _logger.LogInformation("PortalMonitor: MySchool login not configured, skipping");
-            return;
+            return "The MySchool login isn't configured — set <b>MySchool__Email</b> and <b>MySchool__Password</b> in the app settings.";
         }
 
         var now = UtcNow();
         var maltaTz = TimeZoneInfo.FindSystemTimeZoneById("Europe/Malta");
         var todayMalta = TimeZoneInfo.ConvertTime(now, maltaTz).Date;
-        if (_alfredOptions.IsInSummerBreak(todayMalta))
+        if (!manual && _alfredOptions.IsInSummerBreak(todayMalta))
         {
             _logger.LogInformation("PortalMonitor: summer break, skipping");
-            return;
+            return "Summer break — skipped.";
         }
+
+        // The timer and /portal-scan must never overlap: both would process (and maybe
+        // alert on) the same entries and overwrite each other's bookkeeping
+        var inFlight = await _stateService.GetPortalScanRequestAsync();
+        if (inFlight is not null && inFlight.RequestedAt > now - ScanInFlightWindow)
+        {
+            _logger.LogInformation("PortalMonitor: a scan started at {At} is still running, skipping", inFlight.RequestedAt);
+            var minutes = Math.Max(1, (int)(now - inFlight.RequestedAt).TotalMinutes);
+            return $"A portal scan is already running (started about {minutes} min ago) — try again in a few minutes.";
+        }
+        await _stateService.SavePortalScanRequestAsync(new NewsRequestStateEntity { RequestedAt = now });
+
+        try
+        {
+            return await ScanCoreAsync(manual, now, maltaTz, todayMalta);
+        }
+        finally
+        {
+            // Only clear this scan's own marker; a leaked one expires on its own
+            try
+            {
+                var current = await _stateService.GetPortalScanRequestAsync();
+                if (current is not null && Math.Abs((current.RequestedAt - now).TotalSeconds) < 1)
+                    await _stateService.ClearPortalScanRequestAsync();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "PortalMonitor: couldn't clear the scan marker — it will expire on its own");
+            }
+        }
+    }
+
+    private async Task<string> ScanCoreAsync(bool manual, DateTimeOffset now, TimeZoneInfo maltaTz, DateTime todayMalta)
+    {
 
         var clock = System.Diagnostics.Stopwatch.StartNew();
         var elapsed = Elapsed ?? (() => clock.Elapsed);
@@ -89,10 +132,10 @@ public class PortalMonitorFunction
 
         // After a failed sign-in (likely a wrong password) only retry once a day, so a bad
         // credential doesn't hammer the portal towards locking Matthew's account
-        if (state.SignInFailedAt is not null && now.UtcDateTime.Hour != ErrorPingHourUtc)
+        if (!manual && state.SignInFailedAt is not null && now.UtcDateTime.Hour != ErrorPingHourUtc)
         {
             _logger.LogInformation("PortalMonitor: sign-in failed at {At}; next retry at {Hour}:20 UTC", state.SignInFailedAt, ErrorPingHourUtc);
-            return;
+            return "Waiting out a failed sign-in.";
         }
 
         PortalSnapshot snapshot;
@@ -106,13 +149,17 @@ public class PortalMonitorFunction
             var firstFailure = state.SignInFailedAt is null;
             state.SignInFailedAt = now;
             await _stateService.SavePortalStateAsync(state);
+            if (manual)
+                return $"⚠️ {System.Net.WebUtility.HtmlEncode(ex.Message)} The hourly check will now retry once a day (07:20 UTC) — send /portal-scan once the login is fixed.";
             if (firstFailure || now.UtcDateTime.Hour == ErrorPingHourUtc)
                 await _notificationService.SendErrorAsync($"{ex.Message} I'll retry once a day until it works.");
-            return;
+            return "Sign-in failed.";
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "PortalMonitor: couldn't read the portal");
+            if (manual)
+                return $"⚠️ MySchool portal check failed: {System.Net.WebUtility.HtmlEncode(ex.Message)}";
             // Until the portal has been read successfully once (setup), the first failure pings
             // straight away — otherwise a broken first run would stay silent until the next
             // morning; a failure that persists then falls back to the once-a-day ping
@@ -126,7 +173,7 @@ public class PortalMonitorFunction
                     await _stateService.SavePortalStateAsync(state);
                 }
             }
-            return;
+            return "Portal read failed.";
         }
 
         var stateChanged = false;
@@ -188,6 +235,7 @@ public class PortalMonitorFunction
         _logger.LogInformation("PortalMonitor: {Pending} new entries, processing {Batch}", pending.Count, batch.Count);
 
         var attempted = 0;
+        var alertsSent = 0;
         var failed = new List<PortalEntry>();
         foreach (var entry in batch)
         {
@@ -204,7 +252,7 @@ public class PortalMonitorFunction
                 // state write) and the retry that follows can't alert a second time
                 await ProcessEntryAsync(snapshot, entry, state, maltaTz, todayMalta, now,
                     alreadyAlerted: alerted.Contains(entry.ResourceId),
-                    onAlerted: () => { if (alerted.Add(entry.ResourceId)) stateChanged = true; },
+                    onAlerted: () => { alertsSent++; if (alerted.Add(entry.ResourceId)) stateChanged = true; },
                     deadline.Token);
                 if (failureCounts.Remove(entry.ResourceId)) stateChanged = true;
             }
@@ -261,7 +309,11 @@ public class PortalMonitorFunction
                 + "New diary notes for yesterday, today or tomorrow will alert in the school chat. Nothing is ever marked read on the portal.";
             try
             {
-                if (!string.IsNullOrWhiteSpace(_alfredOptions.PersonalTelegramChatId))
+                if (manual)
+                {
+                    // The /portal-scan reply carries the same news
+                }
+                else if (!string.IsNullOrWhiteSpace(_alfredOptions.PersonalTelegramChatId))
                     await _notificationService.SendPersonalAlertAsync(message);
                 else
                     await _notificationService.SendAlertAsync(message);
@@ -282,12 +334,36 @@ public class PortalMonitorFunction
             await _stateService.SavePortalStateAsync(state);
         }
 
+        var givenUpLines = string.Join("\n", newlyGivenUp.Select(e => $"• {e.Course.Name}: {e.Title}"));
+        var filedCount = attempted - failures;
+        var left = Math.Max(0, pending.Count - filedCount);
+        if (manual)
+        {
+            var courses = snapshot.Entries.Select(e => e.Course.Id).Distinct().Count();
+            var summary = new System.Text.StringBuilder(
+                $"📚 <b>MySchool portal checked</b>\n\n{snapshot.Entries.Count} diary entr{(snapshot.Entries.Count == 1 ? "y" : "ies")} across {courses} course{(courses == 1 ? "" : "s")}; "
+                + (pending.Count == 0
+                    ? "nothing new."
+                    : $"{pending.Count} new to file. Filed {filedCount} now"
+                      + (alertsSent > 0 ? $" ({alertsSent} alert{(alertsSent == 1 ? "" : "s")} sent to the school chat)" : "")
+                      + (left > 0 ? $"; {left} still to go — the hourly check carries on, or send /portal-scan again." : ".")));
+            // Entries given up on this run are listed below, not promised a retry
+            var retrying = failures - newlyGivenUp.Count;
+            if (runWideFailure)
+                summary.Append($"\n\n⚠️ All {failures} entries I tried failed — likely an outage (Claude API, portal or storage).");
+            else if (retrying > 0)
+                summary.Append($"\n\n⚠️ {retrying} entr{(retrying == 1 ? "y" : "ies")} failed; I'll retry them.");
+            if (newlyGivenUp.Count > 0)
+                summary.Append($"\n\nGave up on these after {MaxAttempts} tries — check them on the portal:\n{System.Net.WebUtility.HtmlEncode(givenUpLines)}");
+            return summary.ToString();
+        }
+
         // Giving up is reported once, straight away; plain failures once a day
         if (newlyGivenUp.Count > 0)
         {
             await _notificationService.SendErrorAsync(
                 $"MySchool portal: gave up on {newlyGivenUp.Count} diary entr{(newlyGivenUp.Count == 1 ? "y" : "ies")} after {MaxAttempts} tries — check them on the portal:\n"
-                + string.Join("\n", newlyGivenUp.Select(e => $"• {e.Course.Name}: {e.Title}")));
+                + givenUpLines);
         }
         else if (failures > 0 && (now.UtcDateTime.Hour == ErrorPingHourUtc || isSetupRun))
         {
@@ -295,6 +371,7 @@ public class PortalMonitorFunction
                 ? $"MySchool portal: every diary entry in this run failed ({failures}) — likely an outage (Claude API, portal or storage); retrying next run."
                 : $"MySchool portal: {failures} diary entr{(failures == 1 ? "y" : "ies")} failed to process; retrying next run.");
         }
+        return $"Filed {filedCount}, {failures} failed, {left} left.";
     }
 
     // Attempts before an entry is given up on

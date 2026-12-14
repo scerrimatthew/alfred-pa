@@ -30,6 +30,7 @@ public class TableStorageStateService : IStateService
     private const string EtfPartition = "etfs";
     private const string NewsRequestRow = "news-request";
     private const string EtfRequestRow = "etf-request";
+    private const string PortalScanRequestRow = "portal-scan";
 
     private readonly TableServiceClient _tableServiceClient;
     private readonly ILogger<TableStorageStateService> _logger;
@@ -804,6 +805,16 @@ public class TableStorageStateService : IStateService
     }
 
     public Task ClearEtfRequestAsync() => ClearRequestMarkerAsync(EtfRequestRow);
+
+    public Task<NewsRequestStateEntity?> GetPortalScanRequestAsync() => GetRequestMarkerAsync(PortalScanRequestRow);
+
+    public Task SavePortalScanRequestAsync(NewsRequestStateEntity entity)
+    {
+        entity.RowKey = PortalScanRequestRow;
+        return SaveRequestMarkerAsync(entity);
+    }
+
+    public Task ClearPortalScanRequestAsync() => ClearRequestMarkerAsync(PortalScanRequestRow);
 
     private async Task<NewsRequestStateEntity?> GetRequestMarkerAsync(string rowKey)
     {
