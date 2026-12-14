@@ -236,6 +236,31 @@ public class PortalMonitorFunction
         }
         var failures = failed.Count;
 
+        // One-time confirmation that the portal login works — a healthy first run is
+        // otherwise silent (the backlog is filed quietly). Best-effort: retried next run
+        if (state.ConnectedNotifiedAt is null)
+        {
+            var filed = attempted - failed.Count;
+            var courseCount = snapshot.Entries.Select(e => e.Course.Id).Distinct().Count();
+            var message =
+                $"📚 <b>MySchool portal connected</b>\n\nI can read the course diaries now: {snapshot.Entries.Count} entr{(snapshot.Entries.Count == 1 ? "y" : "ies")} across {courseCount} course{(courseCount == 1 ? "" : "s")}. "
+                + $"Filed {filed} this run; {Math.Max(0, pending.Count - filed)} still to go, up to {_options.MaxEntriesPerRun} an hour, quietly — they feed the digest, calendar and chat. "
+                + "New diary notes for yesterday, today or tomorrow will alert in the school chat. Nothing is ever marked read on the portal.";
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(_alfredOptions.PersonalTelegramChatId))
+                    await _notificationService.SendPersonalAlertAsync(message);
+                else
+                    await _notificationService.SendAlertAsync(message);
+                state.ConnectedNotifiedAt = now;
+                stateChanged = true;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "PortalMonitor: couldn't send the connected message; retrying next run");
+            }
+        }
+
         if (stateChanged)
         {
             state.FailureCounts = failureCounts.Count == 0 ? null : string.Join(";", failureCounts.Select(kv => $"{kv.Key}={kv.Value}"));

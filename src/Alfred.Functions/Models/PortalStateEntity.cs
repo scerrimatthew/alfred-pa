@@ -27,4 +27,7 @@ public class PortalStateEntity : ITableEntity
     // When sign-in last failed (likely a wrong password): retries back off to once a day
     // so a bad credential doesn't hammer the portal towards locking the account
     public DateTimeOffset? SignInFailedAt { get; set; }
+
+    // When the one-time "portal connected" confirmation was sent (null = not yet)
+    public DateTimeOffset? ConnectedNotifiedAt { get; set; }
 }

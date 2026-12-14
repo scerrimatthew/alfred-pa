@@ -34,7 +34,8 @@ public class PortalMonitorFunctionTests
     // Ids up to 1000 were on the portal when the monitor first read it (backlog); above are new
     private const long BaselineMax = 1000;
 
-    private PortalStateEntity? _portalState = new() { BaselineAt = BaselineAt, BaselineMaxResourceId = BaselineMax };
+    // Default: an established monitor — baseline set, "connected" note already sent
+    private PortalStateEntity? _portalState = new() { BaselineAt = BaselineAt, BaselineMaxResourceId = BaselineMax, ConnectedNotifiedAt = BaselineAt };
     private readonly List<SchoolEmail> _summarized = [];
     private readonly List<PortalStateEntity> _saves = [];
 
@@ -53,6 +54,7 @@ public class PortalMonitorFunctionTests
                 GaveUpIds = s.GaveUpIds,
                 AlertedIds = s.AlertedIds,
                 SignInFailedAt = s.SignInFailedAt,
+                ConnectedNotifiedAt = s.ConnectedNotifiedAt,
             });
         });
 
@@ -113,6 +115,9 @@ public class PortalMonitorFunctionTests
     // GaveUpIds entry given up `daysAgo` before Now, in the stored "id@UTC" format
     private static string GaveUp(string id, double daysAgo = 1) =>
         $"{id}@{Now.AddDays(-daysAgo).UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", System.Globalization.CultureInfo.InvariantCulture)}";
+
+    // First read still to come, but the one-time "connected" note is out of the way
+    private static PortalStateEntity NoBaselineYet() => new() { ConnectedNotifiedAt = BaselineAt };
 
     private static DateTimeOffset MaltaThreePm(int year, int month, int day, int offsetHours = 1) =>
         new(year, month, day, 15, 0, 0, TimeSpan.FromHours(offsetHours));
@@ -244,7 +249,7 @@ public class PortalMonitorFunctionTests
     [Fact]
     public async Task FirstSuccessfulRead_SetsTheBaselineToTheHighestNumericId()
     {
-        _portalState = null;
+        _portalState = NoBaselineYet();
         GivenEntries(Entry("17", "1/10/2026"), Entry("1203", "2/10/2026"), Entry("abc", "3/10/2026"), Entry("999", "4/10/2026"));
 
         await Run(CreateFunction());
@@ -259,12 +264,13 @@ public class PortalMonitorFunctionTests
     public async Task EmptyFirstRead_SetsNoBaselineSoTheNextNonEmptyReadDoes()
     {
         // A 0 baseline would make every old undated entry that shows up later look new
-        _portalState = null;
+        _portalState = NoBaselineYet();
         GivenEntries();
 
         await Run(CreateFunction());
 
         Assert.Empty(_saves);
+        Assert.Null(_portalState.BaselineAt);
 
         GivenEntries(Entry("40", "Show and tell schedule"), Entry("41", "1/10/2026"));
         var later = Now.AddHours(1);
@@ -281,7 +287,7 @@ public class PortalMonitorFunctionTests
     [Fact]
     public async Task FirstSuccessfulRead_TreatsExistingUndatedEntriesAsQuietBacklog()
     {
-        _portalState = null;
+        _portalState = NoBaselineYet();
         GivenEntries(Entry("50", "Show and tell schedule"));
         _summarizer.SummarizeEmailAsync(Arg.Any<SchoolEmail>()).Returns(Digest(requiresImmediateAlert: true,
             calendarEvents: [Event("Show and tell", new DateTime(2026, 12, 18))]));
@@ -1226,5 +1232,120 @@ public class PortalMonitorFunctionTests
         await Run(CreateFunction());
 
         Assert.Null(Assert.Single(_saves).GaveUpIds);
+    }
+
+    // ---------- one-time "connected" note ----------
+
+    private const string NotePrefix = "📚 <b>MySchool portal connected</b>\n\n";
+
+    [Fact]
+    public async Task FirstSuccessfulRun_SendsTheConnectedNoteOnceWithCounts()
+    {
+        _portalState = null;
+        var art = new PortalCourse("8002", "Art Year 2 Roses");
+        GivenEntries(Entry("1", "1/10/2026"), Entry("2", "2/10/2026", art), Entry("3", "3/10/2026"));
+        _state.IsEmailProcessedAsync("portal-3").Returns(true); // 2 pending
+        GivenContentFails("2");
+
+        await Run(CreateFunction());
+
+        await _notifications.Received(1).SendAlertAsync(Arg.Is<string>(m =>
+            m.StartsWith(NotePrefix + "I can read the course diaries now: 3 entries across 2 courses. "
+                + "Filed 1 this run; 1 still to go, up to 10 an hour, quietly — ")
+            && m.Contains("Nothing is ever marked read on the portal.")));
+        var saved = Assert.Single(_saves);
+        Assert.Equal(Now, saved.ConnectedNotifiedAt);
+        Assert.Equal(Now, saved.BaselineAt); // same save carries the baseline
+    }
+
+    [Fact]
+    public async Task ConnectedNote_UsesTheSingularAndCountsWhatTheCapLeavesBehind()
+    {
+        _portalState = new PortalStateEntity();
+        GivenEntries(Entry("1", "1/10/2026"));
+
+        await Run(CreateFunction());
+
+        await _notifications.Received(1).SendAlertAsync(Arg.Is<string>(m =>
+            m.Contains("now: 1 entry across 1 course. Filed 1 this run; 0 still to go, up to 10 an hour")));
+
+        // A bigger backlog than one batch: the rest is still to go
+        _notifications.ClearReceivedCalls();
+        _portalState = new PortalStateEntity();
+        GivenEntries(Enumerable.Range(1, 5).Select(i => Entry($"{i}", $"{i}/10/2026")).ToArray());
+
+        await Run(CreateFunction(mutate: o => o.MaxEntriesPerRun = 2));
+
+        await _notifications.Received(1).SendAlertAsync(Arg.Is<string>(m =>
+            m.Contains("now: 5 entries across 1 course. Filed 2 this run; 3 still to go, up to 2 an hour")));
+    }
+
+    [Fact]
+    public async Task ConnectedNote_GoesToThePersonalChatWhenOneIsConfigured()
+    {
+        _portalState = null;
+        GivenEntries(Entry("1", "1/10/2026"));
+
+        await Run(CreateFunction(alfred: o => o.PersonalTelegramChatId = "777"));
+
+        await _notifications.Received(1).SendPersonalAlertAsync(Arg.Is<string>(m => m.StartsWith(NotePrefix)), Arg.Any<IReadOnlyList<NotificationButton>?>());
+        await _notifications.DidNotReceiveWithAnyArgs().SendAlertAsync(default!);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    public async Task ConnectedNote_FallsBackToTheSchoolChatWithoutAPersonalOne(string personalChat)
+    {
+        _portalState = null;
+        GivenEntries(Entry("1", "1/10/2026"));
+
+        await Run(CreateFunction(alfred: o => o.PersonalTelegramChatId = personalChat));
+
+        await _notifications.Received(1).SendAlertAsync(Arg.Is<string>(m => m.StartsWith(NotePrefix)));
+        await _notifications.DidNotReceiveWithAnyArgs().SendPersonalAlertAsync(default!, default);
+    }
+
+    [Fact]
+    public async Task ConnectedNote_IsNotSentAgainOnceRecorded()
+    {
+        // The fixture's state already has ConnectedNotifiedAt
+        GivenEntries(Entry("1", "1/10/2026"));
+
+        await Run(CreateFunction(alfred: o => o.PersonalTelegramChatId = "777"));
+
+        await _notifications.DidNotReceiveWithAnyArgs().SendAlertAsync(default!);
+        await _notifications.DidNotReceiveWithAnyArgs().SendPersonalAlertAsync(default!, default);
+        Assert.Empty(_saves);
+    }
+
+    [Fact]
+    public async Task ConnectedNoteSendFailure_LeavesItUnsetForNextRunAndTheRunCompletes()
+    {
+        _portalState = new PortalStateEntity();
+        GivenEntries(Entry("1", "1/10/2026"));
+        _notifications.SendAlertAsync(Arg.Is<string>(m => m.StartsWith(NotePrefix))).ThrowsAsync(new HttpRequestException("telegram down"));
+
+        await Run(CreateFunction());
+
+        await ReceivedMarkProcessed("portal-1", MaltaThreePm(2026, 10, 1, offsetHours: 2));
+        var saved = Assert.Single(_saves); // the baseline still lands
+        Assert.Null(saved.ConnectedNotifiedAt);
+        Assert.Equal(Now, saved.BaselineAt);
+    }
+
+    [Theory]
+    [InlineData(true)] // sign-in failure
+    [InlineData(false)] // portal outage
+    public async Task ConnectedNote_IsNotSentWhenTheFetchFails(bool signIn)
+    {
+        _portalState = null;
+        GivenFetchThrows(signIn ? new PortalSignInException("MySchool sign-in failed.") : new HttpRequestException("portal 502"));
+
+        await Run(CreateFunction(now: PingHour, alfred: o => o.PersonalTelegramChatId = "777"));
+
+        await _notifications.DidNotReceive().SendAlertAsync(Arg.Is<string>(m => m.StartsWith(NotePrefix)));
+        await _notifications.DidNotReceiveWithAnyArgs().SendPersonalAlertAsync(default!, default);
+        Assert.All(_saves, s => Assert.Null(s.ConnectedNotifiedAt));
     }
 }
