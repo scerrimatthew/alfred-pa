@@ -6,6 +6,9 @@ namespace Alfred.Functions.Tests.Support;
 
 internal sealed record RecordedRequest(HttpMethod Method, Uri Uri, string? Body)
 {
+    // Request headers as sent (HttpClient's default headers included)
+    public IReadOnlyDictionary<string, string> Headers { get; init; } = new Dictionary<string, string>();
+
     public string Path => Uri.AbsolutePath;
     public string Query => Uri.Query;
 }
@@ -56,7 +59,11 @@ internal sealed class FakeHttpHandler : HttpMessageHandler
         // Like a real handler: a cancelled request never reaches the wire (so isn't recorded)
         cancellationToken.ThrowIfCancellationRequested();
         var body = request.Content is null ? null : await request.Content.ReadAsStringAsync(cancellationToken);
-        Requests.Add(new RecordedRequest(request.Method, request.RequestUri!, body));
+        Requests.Add(new RecordedRequest(request.Method, request.RequestUri!, body)
+        {
+            // Raw values as written to the wire (parsed views would re-tokenize the User-Agent)
+            Headers = request.Headers.NonValidated.ToDictionary(h => h.Key, h => h.Value.ToString(), StringComparer.OrdinalIgnoreCase),
+        });
 
         if (_queue.Count > 0)
             return _queue.Dequeue()(request);

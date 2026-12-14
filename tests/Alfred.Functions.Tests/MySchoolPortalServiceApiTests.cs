@@ -181,6 +181,94 @@ public class MySchoolPortalServiceApiTests
         Assert.Empty(_http.RequestsTo("/content/"));
     }
 
+    // ---------- browser-like requests and named errors ----------
+
+    [Fact]
+    public async Task EveryPortalRequest_LooksLikeABrowser()
+    {
+        RouteHappyPortal();
+        var service = CreateService();
+        var snapshot = await service.FetchEntriesAsync();
+        await service.FetchContentAsync(snapshot, snapshot.Entries[0]);
+
+        Assert.Contains("Chrome/", MySchoolPortalService.BrowserUserAgent);
+        // login GET, login_check POST, diary GET, table POSTs, course GET, content POST
+        Assert.Contains(_http.Requests, r => r.Method == HttpMethod.Get && r.Path == "/login");
+        Assert.Contains(_http.Requests, r => r.Path == "/login_check");
+        Assert.Contains(_http.Requests, r => r.Path.EndsWith("course_diary_for_parents.php"));
+        Assert.Contains(_http.Requests, r => r.Path == "/data/common_handler.php");
+        Assert.All(_http.Requests, r =>
+        {
+            Assert.Equal(MySchoolPortalService.BrowserUserAgent, r.Headers["User-Agent"]);
+            Assert.Equal("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", r.Headers["Accept"]);
+            Assert.Equal("en-GB,en;q=0.9", r.Headers["Accept-Language"]);
+        });
+    }
+
+    [Fact]
+    public async Task LoginCheck500_NamesThePageAndKeepsTheStatus()
+    {
+        _http.RouteResponder("GET /login", _ => Html(LoginPage));
+        _http.RouteResponder("POST /login_check", _ => new HttpResponseMessage(HttpStatusCode.InternalServerError) { Content = new StringContent("oops") });
+
+        var ex = await Assert.ThrowsAsync<HttpRequestException>(() => CreateService().FetchEntriesAsync());
+
+        Assert.Equal("MySchool returned 500 (Internal Server Error) for /login_check", ex.Message);
+        Assert.Equal(HttpStatusCode.InternalServerError, ex.StatusCode);
+    }
+
+    [Fact]
+    public async Task LoginCheckRedirectedToAFailingPage_NamesBothPages()
+    {
+        _http.RouteResponder("GET /login", _ => Html(LoginPage));
+        _http.RouteResponder("POST /login_check", _ => new HttpResponseMessage(HttpStatusCode.InternalServerError)
+        {
+            Content = new StringContent("oops"),
+            RequestMessage = new HttpRequestMessage(HttpMethod.Get, BaseUrl + "/dashboard"),
+        });
+
+        var ex = await Assert.ThrowsAsync<HttpRequestException>(() => CreateService().FetchEntriesAsync());
+
+        Assert.Equal("MySchool returned 500 (Internal Server Error) for /login_check → /dashboard", ex.Message);
+        Assert.Equal(HttpStatusCode.InternalServerError, ex.StatusCode);
+    }
+
+    [Fact]
+    public async Task DiaryPage500_NamesThePage()
+    {
+        _http.RouteResponder("GET /login", _ => Html(LoginPage));
+        _http.RouteResponder("POST /login_check", req => Landed(req, "<html>Welcome</html>", "/home"));
+        _http.RouteResponder("GET /content/course_diary/course_diary_for_parents.php", _ => Html("oops", HttpStatusCode.InternalServerError));
+
+        var ex = await Assert.ThrowsAsync<HttpRequestException>(() => CreateService().FetchEntriesAsync());
+
+        Assert.Equal("MySchool returned 500 (Internal Server Error) for /content/course_diary/course_diary_for_parents.php", ex.Message);
+        Assert.Equal(HttpStatusCode.InternalServerError, ex.StatusCode);
+    }
+
+    [Theory]
+    [InlineData(null)] // the handler answered at the requested path
+    [InlineData("/data/common_handler.php")] // landed on the same path (query differs)
+    public async Task AjaxPost503_NamesTheActionOnly(string? landedPath)
+    {
+        _http.RouteResponder("GET /login", _ => Html(LoginPage));
+        _http.RouteResponder("POST /login_check", req => Landed(req, "<html>Welcome</html>", "/home"));
+        _http.RouteResponder("GET /content/course_diary/course_diary_for_parents.php", _ => Html(DiaryPage));
+        _http.RouteResponder("POST /data/common_handler.php", req =>
+        {
+            var response = Html("busy", HttpStatusCode.ServiceUnavailable);
+            response.RequestMessage = landedPath is null ? req : new HttpRequestMessage(HttpMethod.Post, BaseUrl + landedPath + "?x=1");
+            return response;
+        });
+
+        var ex = await Assert.ThrowsAsync<HttpRequestException>(() => CreateService().FetchEntriesAsync());
+
+        Assert.Equal(
+            "MySchool returned 503 (Service Unavailable) for /data/common_handler.php?action=Course_Resource::AJAX_U_BuildCourseDiaryTable",
+            ex.Message);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, ex.StatusCode);
+    }
+
     // ---------- entries ----------
 
     [Fact]

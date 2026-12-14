@@ -44,13 +44,39 @@ public partial class MySchoolPortalService : IMySchoolPortalService
 
     private string BaseUrl => _options.BaseUrl.TrimEnd('/');
 
-    private HttpClient Http => _http ??= new HttpClient(
-        HandlerFactory?.Invoke() ?? new HttpClientHandler { CookieContainer = new CookieContainer(), AllowAutoRedirect = true },
-        disposeHandler: true)
+    private HttpClient Http => _http ??= CreateClient();
+
+    private HttpClient CreateClient()
     {
-        // Short per request — the caller's deadline token bounds the run as a whole
-        Timeout = TimeSpan.FromSeconds(20),
-    };
+        var client = new HttpClient(
+            HandlerFactory?.Invoke() ?? new HttpClientHandler { CookieContainer = new CookieContainer(), AllowAutoRedirect = true },
+            disposeHandler: true)
+        {
+            // Short per request — the caller's deadline token bounds the run as a whole
+            Timeout = TimeSpan.FromSeconds(20),
+        };
+        // Look like the browser the portal was built for: its signed-in pages answer a
+        // header-less client with a 500
+        client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", BrowserUserAgent);
+        client.DefaultRequestHeaders.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+        client.DefaultRequestHeaders.TryAddWithoutValidation("Accept-Language", "en-GB,en;q=0.9");
+        return client;
+    }
+
+    internal const string BrowserUserAgent =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+    // EnsureSuccessStatusCode, but naming the page — "500 on /login_check → /dashboard"
+    // says where the portal broke, a bare "500 (Internal Server Error)" doesn't
+    private static void EnsureSuccess(HttpResponseMessage response, string requested)
+    {
+        if (response.IsSuccessStatusCode) return;
+        var landed = response.RequestMessage?.RequestUri?.AbsolutePath;
+        var where = landed is not null && landed != requested.Split('?')[0] ? $"{requested} → {landed}" : requested;
+        throw new HttpRequestException(
+            $"MySchool returned {(int)response.StatusCode} ({response.ReasonPhrase}) for {where}",
+            inner: null, response.StatusCode);
+    }
 
     public async Task<PortalSnapshot> FetchEntriesAsync(CancellationToken cancellationToken = default)
     {
@@ -184,7 +210,7 @@ public partial class MySchoolPortalService : IMySchoolPortalService
 
         using var response = await Http.PostAsync($"{BaseUrl}/login_check", new FormUrlEncodedContent(form), cancellationToken);
         // A server error is the portal's problem, not a bad password — don't blame the credentials
-        response.EnsureSuccessStatusCode();
+        EnsureSuccess(response, "/login_check");
         var body = await response.Content.ReadAsStringAsync(cancellationToken);
         var landedOnLogin = response.RequestMessage?.RequestUri?.AbsolutePath.TrimEnd('/') == "/login";
         if (landedOnLogin || body.Contains("id=\"login_form\""))
@@ -196,7 +222,7 @@ public partial class MySchoolPortalService : IMySchoolPortalService
     private async Task<string> GetStringAsync(string path, CancellationToken cancellationToken)
     {
         using var response = await Http.GetAsync(BaseUrl + path, cancellationToken);
-        response.EnsureSuccessStatusCode();
+        EnsureSuccess(response, path);
         return await response.Content.ReadAsStringAsync(cancellationToken);
     }
 
@@ -211,7 +237,7 @@ public partial class MySchoolPortalService : IMySchoolPortalService
         };
         request.Headers.Add("X-Requested-With", "XMLHttpRequest");
         using var response = await Http.SendAsync(request, cancellationToken);
-        response.EnsureSuccessStatusCode();
+        EnsureSuccess(response, $"/data/common_handler.php?action={action}");
         return await response.Content.ReadAsStringAsync(cancellationToken);
     }
 
