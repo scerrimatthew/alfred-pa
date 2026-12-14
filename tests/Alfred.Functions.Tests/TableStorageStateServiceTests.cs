@@ -53,6 +53,7 @@ public class TableStorageStateServiceTests
         var backfillStateClient = Substitute.For<TableClient>();
         ConfigureStore<BackfillStateEntity>(backfillStateClient, _backfillTable);
         ConfigureStore<SchoolRescanStateEntity>(backfillStateClient, _backfillTable);
+        ConfigureStore<PortalStateEntity>(backfillStateClient, _backfillTable);
         var newsRulesClient = CreateTableClient(_newsRules);
         var userFactsClient = CreateTableClient(_userFacts);
         var reportedNewsClient = CreateTableClient(_reportedNews);
@@ -937,6 +938,73 @@ public class TableStorageStateServiceTests
     }
 
     // ---- School rescan marker ----
+
+    // ---- PortalMonitor state ----
+
+    [Fact]
+    public async Task PortalState_IsNullUntilSavedThenRoundTrips()
+    {
+        Assert.Null(await _service.GetPortalStateAsync());
+
+        await _service.SavePortalStateAsync(new PortalStateEntity
+        {
+            BaselineAt = new DateTimeOffset(2026, 12, 1, 9, 20, 0, TimeSpan.Zero),
+            BaselineMaxResourceId = 1203,
+            FailureCounts = "101=2",
+            GaveUpIds = "77",
+            AlertedIds = "101;102",
+            SignInFailedAt = new DateTimeOffset(2026, 12, 2, 7, 20, 0, TimeSpan.Zero),
+        });
+
+        var loaded = await _service.GetPortalStateAsync();
+        Assert.NotNull(loaded);
+        Assert.Equal(1203, loaded.BaselineMaxResourceId);
+        Assert.Equal("101=2", loaded.FailureCounts);
+        Assert.Equal("77", loaded.GaveUpIds);
+        Assert.Equal("101;102", loaded.AlertedIds);
+        Assert.Equal(new DateTimeOffset(2026, 12, 2, 7, 20, 0, TimeSpan.Zero), loaded.SignInFailedAt);
+        var row = Assert.Single(_backfillTable);
+        Assert.Equal(("portal", "state"), (row.PartitionKey, row.RowKey));
+    }
+
+    [Fact]
+    public async Task PortalState_SavingAgainReplacesTheSingleRowAndLeavesOtherMarkersAlone()
+    {
+        await _service.SaveSchoolRescanStateAsync(new SchoolRescanStateEntity { WindowStart = DateTimeOffset.UnixEpoch, RequestedAt = DateTimeOffset.UnixEpoch });
+        await _service.SavePortalStateAsync(new PortalStateEntity { FailureCounts = "1=1" });
+
+        await _service.SavePortalStateAsync(new PortalStateEntity { FailureCounts = "1=2" });
+
+        Assert.Equal("1=2", (await _service.GetPortalStateAsync())!.FailureCounts);
+        Assert.Equal(2, _backfillTable.Count);
+        Assert.NotNull(await _service.GetSchoolRescanStateAsync());
+    }
+
+    [Fact]
+    public async Task ForgetSchoolEmail_DeletesOnlyTheSchoolPartitionRow()
+    {
+        var now = DateTimeOffset.UtcNow;
+        _processedEmails.Add(Entity("emails", "portal-101", now));
+        _processedEmails.Add(Entity("personal", "portal-101", now));
+        _processedEmails.Add(Entity("emails", "portal-102", now));
+
+        await _service.ForgetSchoolEmailAsync("portal-101");
+
+        Assert.False(await _service.IsEmailProcessedAsync("portal-101"));
+        Assert.True(await _service.IsEmailProcessedAsync("portal-102"));
+        Assert.Contains(_processedEmails, e => e.PartitionKey == "personal" && e.RowKey == "portal-101");
+        Assert.Equal(2, _processedEmails.Count);
+    }
+
+    [Fact]
+    public async Task ForgetSchoolEmail_MissingRow_IsNotAnError()
+    {
+        _processedEmails.Add(Entity("emails", "portal-102", DateTimeOffset.UtcNow));
+
+        await _service.ForgetSchoolEmailAsync("portal-999");
+
+        Assert.Single(_processedEmails);
+    }
 
     [Fact]
     public async Task SchoolRescanState_SaveGetClearRoundTrip()

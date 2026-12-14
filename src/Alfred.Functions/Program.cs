@@ -4,6 +4,7 @@ using Alfred.Functions.Services.Calendar;
 using Alfred.Functions.Services.Gmail;
 using Alfred.Functions.Services.Notifications;
 using Alfred.Functions.Services.Pdf;
+using Alfred.Functions.Services.Portal;
 using Alfred.Functions.Services.State;
 using Azure.Data.Tables;
 using Microsoft.Azure.Functions.Worker;
@@ -20,6 +21,7 @@ var host = new HostBuilder()
         // Configuration
         services.Configure<AlfredOptions>(context.Configuration.GetSection(AlfredOptions.SectionName));
         services.Configure<GoogleOptions>(context.Configuration.GetSection(GoogleOptions.SectionName));
+        services.Configure<MySchoolOptions>(context.Configuration.GetSection(MySchoolOptions.SectionName));
 
         // Azure Table Storage
         var storageConnectionString = context.Configuration["AzureWebJobsStorage"]!;
@@ -35,6 +37,8 @@ var host = new HostBuilder()
         services.AddSingleton<IAnthropicCostService, AnthropicCostService>();
         services.AddSingleton<ICalendarService, GoogleCalendarService>();
         services.AddSingleton<INotificationService, TelegramNotificationService>();
+        // Transient: each instance is one signed-in portal session with its own cookie jar
+        services.AddTransient<IMySchoolPortalService, MySchoolPortalService>();
     })
     .Build();
 

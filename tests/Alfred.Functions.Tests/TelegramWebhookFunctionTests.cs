@@ -889,6 +889,83 @@ public class TelegramWebhookFunctionTests
         await _state.ReceivedWithAnyArgs(2).SaveSchoolRescanStateAsync(default!);
     }
 
+    // Upcoming and past Alfred events, some built from MySchool portal entries ("portal-<id>")
+    private void SetUpCalendarWithPortalEvents()
+    {
+        SetUpSchoolEvents(
+            AllDaySchoolEvent("up-portal", "Show and tell", "2100-05-10"),
+            AllDaySchoolEvent("up-portal-2", "Christmas concert", "2100-05-11"),
+            AllDaySchoolEvent("up-gmail", "Sports day", "2100-05-12"),
+            AllDaySchoolEvent("past-portal", "Old outing", TodayMalta().AddDays(-3)),
+            AllDaySchoolEvent("up-fail", "Mufti day", "2100-05-13"));
+        SetUpMappingsFromEmails(
+            ("h1", "up-portal", "portal-101"),
+            ("h2", "up-portal", "portal-101"), // the same entry mapped twice to one event
+            ("h3", "up-portal-2", "portal-101"), // …and to another event
+            ("h4", "up-portal-2", "portal-102"),
+            ("h5", "up-gmail", "msg-abc"), // Gmail-sourced: the email sweep rebuilds it
+            ("h6", "past-portal", "portal-200"), // past: nothing to rebuild
+            ("h7", "up-fail", "portal-300")); // its delete fails below
+        _calendar.DeleteSchoolEventAsync("up-fail").ThrowsAsync(new InvalidOperationException("403"));
+    }
+
+    [Fact]
+    public async Task SchoolRescanConfirm_HandsPortalEntriesBehindDeletedUpcomingEventsBackOnce()
+    {
+        SetUpCalendarWithPortalEvents();
+        var calls = new List<string>();
+        _calendar.When(c => c.DeleteSchoolEventAsync(Arg.Any<string>())).Do(ci => calls.Add("delete " + ci.Arg<string>()));
+        _state.When(s => s.ForgetSchoolEmailAsync(Arg.Any<string>())).Do(ci => calls.Add("forget " + ci.Arg<string>()));
+
+        await RunAsync(MessageUpdate(PersonalChatId, UserId, "/school-rescan confirm"));
+
+        await _state.Received(1).ForgetSchoolEmailAsync("portal-101");
+        await _state.Received(1).ForgetSchoolEmailAsync("portal-102");
+        await _state.Received(2).ForgetSchoolEmailAsync(Arg.Any<string>());
+        // Forgetting happens after the whole delete loop, never interleaved with it
+        var lastDelete = calls.FindLastIndex(c => c.StartsWith("delete "));
+        var firstForget = calls.FindIndex(c => c.StartsWith("forget "));
+        Assert.True(firstForget > lastDelete, string.Join(", ", calls));
+    }
+
+    [Fact]
+    public async Task SchoolRescanConfirm_DoesNotForgetPastFailedOrGmailSources()
+    {
+        SetUpCalendarWithPortalEvents();
+
+        await RunAsync(MessageUpdate(PersonalChatId, UserId, "/school-rescan confirm"));
+
+        await _state.DidNotReceive().ForgetSchoolEmailAsync("portal-200");
+        await _state.DidNotReceive().ForgetSchoolEmailAsync("portal-300");
+        await _state.DidNotReceive().ForgetSchoolEmailAsync("msg-abc");
+    }
+
+    [Fact]
+    public async Task SchoolRescanConfirm_ForgetFailure_IsSwallowedAndTheResetCompletes()
+    {
+        SetUpCalendarWithPortalEvents();
+        CaptureReply();
+        CaptureMarkerSaves();
+        _state.ForgetSchoolEmailAsync("portal-101").ThrowsAsync(new TimeoutException("tables down"));
+
+        await RunAsync(MessageUpdate(PersonalChatId, UserId, "/school-rescan confirm"));
+
+        await _state.Received(1).ForgetSchoolEmailAsync("portal-102");
+        Assert.NotNull(_lastRescanReply);
+        Assert.StartsWith("🧹 Deleted 4 event(s)", _lastRescanReply);
+        Assert.False(_markerSaves.Last().DeletionPending); // the sweep is still released
+    }
+
+    [Fact]
+    public async Task SchoolRescanPreview_ForgetsNothing()
+    {
+        SetUpCalendarWithPortalEvents();
+
+        await RunAsync(MessageUpdate(PersonalChatId, UserId, "/school-rescan"));
+
+        await _state.DidNotReceiveWithAnyArgs().ForgetSchoolEmailAsync(default!);
+    }
+
     [Fact]
     public async Task SchoolRescanConfirm_RemovesAMappingOnlyAfterItsEventIsDeleted()
     {

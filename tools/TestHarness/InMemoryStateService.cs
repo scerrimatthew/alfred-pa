@@ -67,6 +67,22 @@ public class InMemoryStateService : IStateService
         return Task.CompletedTask;
     }
 
+    private PortalStateEntity? _portalState;
+
+    public Task<PortalStateEntity?> GetPortalStateAsync() => Task.FromResult(_portalState);
+
+    public Task SavePortalStateAsync(PortalStateEntity entity)
+    {
+        _portalState = entity;
+        return Task.CompletedTask;
+    }
+
+    public Task ForgetSchoolEmailAsync(string messageId)
+    {
+        _emails.Remove(messageId);
+        return Task.CompletedTask;
+    }
+
     private SchoolRescanStateEntity? _schoolRescanState;
 
     public Task<SchoolRescanStateEntity?> GetSchoolRescanStateAsync() => Task.FromResult(_schoolRescanState);

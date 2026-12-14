@@ -14,6 +14,9 @@ public interface IStateService
     Task<SchoolRescanStateEntity?> GetSchoolRescanStateAsync();
     Task SaveSchoolRescanStateAsync(SchoolRescanStateEntity entity);
     Task ClearSchoolRescanStateAsync();
+    Task<PortalStateEntity?> GetPortalStateAsync();
+    Task SavePortalStateAsync(PortalStateEntity entity);
+    Task ForgetSchoolEmailAsync(string messageId);
     Task<List<ProcessedEmailEntity>> GetPersonalEmailsNeedingReplyAsync(DateTimeOffset since);
     Task ClearNeedsReplyAsync(string messageId);
     Task<ProcessedEmailEntity?> GetPersonalEmailAsync(string messageId);

@@ -696,6 +696,8 @@ public class TelegramWebhookFunction
             await _notificationService.SendMessageAsync(chatId, $"On it — deleting {alfredEvents.Count} event(s)…");
 
         var clock = System.Diagnostics.Stopwatch.StartNew();
+        var upcomingIds = upcoming.Select(e => e.Id).ToHashSet();
+        var portalEntriesToRebuild = new HashSet<string>();
         var deleted = 0;
         var remaining = 0;
         var failed = new List<string>();
@@ -712,6 +714,11 @@ public class TelegramWebhookFunction
             {
                 await _calendarService.DeleteSchoolEventAsync(ev.Id);
                 deleted++;
+                // Upcoming events from MySchool portal entries are rebuilt by the
+                // PortalMonitor, not the Gmail sweep — forget those entries so it re-reads them
+                if (upcomingIds.Contains(ev.Id))
+                    foreach (var m in mappingsById[ev.Id].Where(m => m.OriginalEmailId.StartsWith("portal-", StringComparison.Ordinal)))
+                        portalEntriesToRebuild.Add(m.OriginalEmailId);
             }
             catch (Exception ex)
             {
@@ -731,6 +738,18 @@ public class TelegramWebhookFunction
             {
                 _logger.LogWarning(ex, "Deleted school event {EventId} but couldn't clear its mapping", ev.Id);
                 stuckMappings.Add(EmailMonitorFunction.DescribeEvent(ev, maltaTz));
+            }
+        }
+
+        foreach (var portalKey in portalEntriesToRebuild)
+        {
+            try
+            {
+                await _stateService.ForgetSchoolEmailAsync(portalKey);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Couldn't hand portal entry {Key} back for rebuilding", portalKey);
             }
         }
 

@@ -367,6 +367,47 @@ public class TableStorageStateService : IStateService
         }
     }
 
+    // PortalMonitor bookkeeping shares the BackfillState table under its own keys
+    public async Task<PortalStateEntity?> GetPortalStateAsync()
+    {
+        var tableClient = _tableServiceClient.GetTableClient(BackfillStateTable);
+        await tableClient.CreateIfNotExistsAsync();
+
+        var keys = new PortalStateEntity();
+        try
+        {
+            return (await tableClient.GetEntityAsync<PortalStateEntity>(keys.PartitionKey, keys.RowKey)).Value;
+        }
+        catch (RequestFailedException ex) when (ex.Status == 404)
+        {
+            return null;
+        }
+    }
+
+    public async Task SavePortalStateAsync(PortalStateEntity entity)
+    {
+        var tableClient = _tableServiceClient.GetTableClient(BackfillStateTable);
+        await tableClient.CreateIfNotExistsAsync();
+        await tableClient.UpsertEntityAsync(entity);
+    }
+
+    // Removes a school-partition ProcessedEmails row so it's picked up again (used by the
+    // school-calendar reset to hand portal entries back to the PortalMonitor)
+    public async Task ForgetSchoolEmailAsync(string messageId)
+    {
+        var tableClient = _tableServiceClient.GetTableClient(ProcessedEmailsTable);
+        await tableClient.CreateIfNotExistsAsync();
+
+        try
+        {
+            await tableClient.DeleteEntityAsync(SchoolPartition, messageId);
+        }
+        catch (RequestFailedException ex) when (ex.Status == 404)
+        {
+            // Already gone
+        }
+    }
+
     public async Task<BackfillStateEntity?> GetBackfillStateAsync()
     {
         var tableClient = _tableServiceClient.GetTableClient(BackfillStateTable);
