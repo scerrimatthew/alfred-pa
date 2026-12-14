@@ -113,7 +113,9 @@ public class PortalMonitorFunction
         catch (Exception ex)
         {
             _logger.LogError(ex, "PortalMonitor: couldn't read the portal");
-            if (now.UtcDateTime.Hour == ErrorPingHourUtc)
+            // Until the portal has been read successfully once (setup), every failure pings —
+            // otherwise a broken first run would stay silent until the next morning
+            if (now.UtcDateTime.Hour == ErrorPingHourUtc || state.ConnectedNotifiedAt is null)
                 await _notificationService.SendErrorAsync($"MySchool portal check failed: {ex.Message}");
             return;
         }
@@ -236,6 +238,8 @@ public class PortalMonitorFunction
         }
         var failures = failed.Count;
 
+        var isSetupRun = state.ConnectedNotifiedAt is null;
+
         // One-time confirmation that the portal login works — a healthy first run is
         // otherwise silent (the backlog is filed quietly). Best-effort: retried next run
         if (state.ConnectedNotifiedAt is null)
@@ -276,7 +280,7 @@ public class PortalMonitorFunction
                 $"MySchool portal: gave up on {newlyGivenUp.Count} diary entr{(newlyGivenUp.Count == 1 ? "y" : "ies")} after {MaxAttempts} tries — check them on the portal:\n"
                 + string.Join("\n", newlyGivenUp.Select(e => $"• {e.Course.Name}: {e.Title}")));
         }
-        else if (failures > 0 && now.UtcDateTime.Hour == ErrorPingHourUtc)
+        else if (failures > 0 && (now.UtcDateTime.Hour == ErrorPingHourUtc || isSetupRun))
         {
             await _notificationService.SendErrorAsync(runWideFailure
                 ? $"MySchool portal: every diary entry in this run failed ({failures}) — likely an outage (Claude API, portal or storage); retrying next run."

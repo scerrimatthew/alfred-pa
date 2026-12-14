@@ -1348,4 +1348,69 @@ public class PortalMonitorFunctionTests
         await _notifications.DidNotReceiveWithAnyArgs().SendPersonalAlertAsync(default!, default);
         Assert.All(_saves, s => Assert.Null(s.ConnectedNotifiedAt));
     }
+
+    // ---------- setup run: failures ping straight away ----------
+
+    [Fact]
+    public async Task SetupRun_FetchFailureOutsideThePingHour_PingsStraightAway()
+    {
+        _portalState = new PortalStateEntity(); // not connected yet
+        GivenFetchThrows(new HttpRequestException("portal 502"));
+
+        await Run(CreateFunction(now: Now));
+
+        await _notifications.Received(1).SendErrorAsync("MySchool portal check failed: portal 502");
+    }
+
+    [Fact]
+    public async Task ConnectedMonitor_FetchFailureOutsideThePingHour_StaysQuiet()
+    {
+        // Fixture state: ConnectedNotifiedAt already set
+        GivenFetchThrows(new HttpRequestException("portal 502"));
+
+        await Run(CreateFunction(now: Now));
+
+        await _notifications.DidNotReceiveWithAnyArgs().SendErrorAsync(default!);
+    }
+
+    [Fact]
+    public async Task SetupRun_EntryFailureOutsideThePingHour_PingsAndStillSendsTheNote()
+    {
+        _portalState = new PortalStateEntity();
+        GivenEntries(Entry("1", "1/10/2026"), Entry("2", "2/10/2026"));
+        GivenContentFails("1");
+
+        await Run(CreateFunction(now: Now));
+
+        await _notifications.Received(1).SendErrorAsync(
+            "MySchool portal: 1 diary entry failed to process; retrying next run.");
+        await _notifications.Received(1).SendAlertAsync(Arg.Is<string>(m => m.StartsWith(NotePrefix) && m.Contains("Filed 1 this run")));
+        Assert.Equal(Now, Assert.Single(_saves).ConnectedNotifiedAt);
+    }
+
+    [Fact]
+    public async Task SetupRun_Outage_PingsWithTheOutageWording()
+    {
+        _portalState = new PortalStateEntity();
+        GivenEntries(Entry("1", "1/10/2026"), Entry("2", "2/10/2026"));
+        GivenContentFails("1", "2");
+
+        await Run(CreateFunction(now: Now));
+
+        await _notifications.Received(1).SendErrorAsync(Arg.Is<string>(m =>
+            m.StartsWith("MySchool portal: every diary entry in this run failed (2) — likely an outage")));
+        // The note itself still goes out (the login works) and is recorded
+        await _notifications.Received(1).SendAlertAsync(Arg.Is<string>(m => m.StartsWith(NotePrefix) && m.Contains("Filed 0 this run")));
+    }
+
+    [Fact]
+    public async Task AfterTheSetupRun_EntryFailuresOutsideThePingHourStayQuiet()
+    {
+        GivenEntries(Entry("1", "1/10/2026"), Entry("2", "2/10/2026"));
+        GivenContentFails("1");
+
+        await Run(CreateFunction(now: Now));
+
+        await _notifications.DidNotReceiveWithAnyArgs().SendErrorAsync(default!);
+    }
 }
