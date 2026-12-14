@@ -269,6 +269,78 @@ public class MySchoolPortalServiceApiTests
         Assert.Equal(HttpStatusCode.ServiceUnavailable, ex.StatusCode);
     }
 
+    [Theory]
+    [InlineData("/auth/login")]
+    [InlineData("/Auth/Login/")]
+    [InlineData("/login/")]
+    public async Task SignIn_LandingOnAnyLoginPage_IsASignInFailureEvenWithoutTheForm(string landedPath)
+    {
+        _http.RouteResponder("GET /login", _ => Html(LoginPage));
+        _http.RouteResponder("POST /login_check", req => Landed(req, "<html>Please sign in</html>", landedPath));
+
+        await Assert.ThrowsAsync<PortalSignInException>(() => CreateService().FetchEntriesAsync());
+
+        Assert.Empty(_http.RequestsTo("/content/"));
+    }
+
+    [Fact]
+    public async Task SignIn_LandingOnAPathThatMerelyContainsLogin_IsNotAFailure()
+    {
+        _http.RouteResponder("GET /login", _ => Html(LoginPage));
+        _http.RouteResponder("POST /login_check", req => Landed(req, "<html>Welcome</html>", "/login-help/welcome"));
+        _http.RouteResponder("GET /content/course_diary/course_diary_for_parents.php", _ => Html(DiaryPage));
+        _http.RouteResponder("POST /data/common_handler.php", _ => Html(Row(101, "14/12/2026")));
+
+        var snapshot = await CreateService().FetchEntriesAsync();
+
+        Assert.NotEmpty(snapshot.Entries);
+    }
+
+    [Fact]
+    public async Task CoursePage500_NamesThePathWithoutTheIds()
+    {
+        _http.RouteResponder("GET /content/course/course_diary.php", _ => Html("oops", HttpStatusCode.InternalServerError));
+        var entry = new PortalEntry("101", new PortalCourse("8001", "Diary Year 2 Roses"), "14/12/2026", "8");
+
+        var ex = await Assert.ThrowsAsync<HttpRequestException>(() =>
+            CreateService().FetchContentAsync(new PortalSnapshot(StudentId, [entry]), entry));
+
+        Assert.Equal("MySchool returned 500 (Internal Server Error) for /content/course/course_diary.php", ex.Message);
+        Assert.DoesNotContain(StudentId, ex.Message);
+        Assert.DoesNotContain("8001", ex.Message);
+    }
+
+    [Fact]
+    public async Task CoursePage500AfterARedirect_NamesBothPathsWithoutTheIds()
+    {
+        _http.RouteResponder("GET /content/course/course_diary.php", _ =>
+        {
+            var response = Html("oops", HttpStatusCode.InternalServerError);
+            response.RequestMessage = new HttpRequestMessage(HttpMethod.Get, BaseUrl + "/error?student_id=4242");
+            return response;
+        });
+        var entry = new PortalEntry("101", new PortalCourse("8001", "Diary Year 2 Roses"), "14/12/2026", "8");
+
+        var ex = await Assert.ThrowsAsync<HttpRequestException>(() =>
+            CreateService().FetchContentAsync(new PortalSnapshot(StudentId, [entry]), entry));
+
+        Assert.Equal("MySchool returned 500 (Internal Server Error) for /content/course/course_diary.php → /error", ex.Message);
+    }
+
+    [Fact]
+    public async Task AjaxPosts_CarryTheDiaryPageAsReferer_PlainGetsDoNot()
+    {
+        RouteHappyPortal();
+        var service = CreateService();
+        var snapshot = await service.FetchEntriesAsync();
+        await service.FetchContentAsync(snapshot, snapshot.Entries[0]);
+
+        var ajax = _http.RequestsTo("/data/common_handler.php").ToList();
+        Assert.Equal(3, ajax.Count); // two diary tables + one content call
+        Assert.All(ajax, r => Assert.Equal(BaseUrl + "/content/course_diary/course_diary_for_parents.php", r.Headers["Referer"]));
+        Assert.All(_http.Requests.Where(r => r.Method == HttpMethod.Get), r => Assert.False(r.Headers.ContainsKey("Referer")));
+    }
+
     // ---------- entries ----------
 
     [Fact]

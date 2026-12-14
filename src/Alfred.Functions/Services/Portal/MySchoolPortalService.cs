@@ -71,8 +71,12 @@ public partial class MySchoolPortalService : IMySchoolPortalService
     private static void EnsureSuccess(HttpResponseMessage response, string requested)
     {
         if (response.IsSuccessStatusCode) return;
+        // Only the page and, for AJAX calls, the action — never the query's ids
+        var requestedPath = requested.Split('?')[0];
+        var action = System.Text.RegularExpressions.Regex.Match(requested, @"[?&]action=([^&]*)");
+        var requestedLabel = action.Success ? $"{requestedPath}?action={action.Groups[1].Value}" : requestedPath;
         var landed = response.RequestMessage?.RequestUri?.AbsolutePath;
-        var where = landed is not null && landed != requested.Split('?')[0] ? $"{requested} → {landed}" : requested;
+        var where = landed is not null && landed != requestedPath ? $"{requestedLabel} → {landed}" : requestedLabel;
         throw new HttpRequestException(
             $"MySchool returned {(int)response.StatusCode} ({response.ReasonPhrase}) for {where}",
             inner: null, response.StatusCode);
@@ -212,7 +216,9 @@ public partial class MySchoolPortalService : IMySchoolPortalService
         // A server error is the portal's problem, not a bad password — don't blame the credentials
         EnsureSuccess(response, "/login_check");
         var body = await response.Content.ReadAsStringAsync(cancellationToken);
-        var landedOnLogin = response.RequestMessage?.RequestUri?.AbsolutePath.TrimEnd('/') == "/login";
+        // A wrong password redirects to /auth/login (the login form plus an "invalid" note)
+        var landedPath = response.RequestMessage?.RequestUri?.AbsolutePath.TrimEnd('/') ?? "";
+        var landedOnLogin = landedPath.EndsWith("/login", StringComparison.OrdinalIgnoreCase);
         if (landedOnLogin || body.Contains("id=\"login_form\""))
             throw new PortalSignInException("MySchool sign-in failed — check the MySchool__Email / MySchool__Password app settings.");
 
@@ -236,6 +242,8 @@ public partial class MySchoolPortalService : IMySchoolPortalService
             Content = new FormUrlEncodedContent(data),
         };
         request.Headers.Add("X-Requested-With", "XMLHttpRequest");
+        // The browser makes these calls from the diary page
+        request.Headers.TryAddWithoutValidation("Referer", $"{BaseUrl}/content/course_diary/course_diary_for_parents.php");
         using var response = await Http.SendAsync(request, cancellationToken);
         EnsureSuccess(response, $"/data/common_handler.php?action={action}");
         return await response.Content.ReadAsStringAsync(cancellationToken);
