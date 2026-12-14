@@ -30,4 +30,8 @@ public class PortalStateEntity : ITableEntity
 
     // When the one-time "portal connected" confirmation was sent (null = not yet)
     public DateTimeOffset? ConnectedNotifiedAt { get; set; }
+
+    // When a portal read failure during setup (before ConnectedNotifiedAt) was pinged
+    // straight away; later setup failures fall back to the once-a-day ping
+    public DateTimeOffset? SetupFailurePingedAt { get; set; }
 }

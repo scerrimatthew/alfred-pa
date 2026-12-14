@@ -953,6 +953,7 @@ public class TableStorageStateServiceTests
             FailureCounts = "101=2",
             GaveUpIds = "77",
             AlertedIds = "101;102",
+            SetupFailurePingedAt = new DateTimeOffset(2026, 12, 1, 8, 20, 0, TimeSpan.Zero),
             SignInFailedAt = new DateTimeOffset(2026, 12, 2, 7, 20, 0, TimeSpan.Zero),
         });
 
@@ -962,6 +963,7 @@ public class TableStorageStateServiceTests
         Assert.Equal("101=2", loaded.FailureCounts);
         Assert.Equal("77", loaded.GaveUpIds);
         Assert.Equal("101;102", loaded.AlertedIds);
+        Assert.Equal(new DateTimeOffset(2026, 12, 1, 8, 20, 0, TimeSpan.Zero), loaded.SetupFailurePingedAt);
         Assert.Equal(new DateTimeOffset(2026, 12, 2, 7, 20, 0, TimeSpan.Zero), loaded.SignInFailedAt);
         var row = Assert.Single(_backfillTable);
         Assert.Equal(("portal", "state"), (row.PartitionKey, row.RowKey));

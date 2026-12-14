@@ -55,6 +55,7 @@ public class PortalMonitorFunctionTests
                 AlertedIds = s.AlertedIds,
                 SignInFailedAt = s.SignInFailedAt,
                 ConnectedNotifiedAt = s.ConnectedNotifiedAt,
+                SetupFailurePingedAt = s.SetupFailurePingedAt,
             });
         });
 
@@ -1360,6 +1361,33 @@ public class PortalMonitorFunctionTests
         await Run(CreateFunction(now: Now));
 
         await _notifications.Received(1).SendErrorAsync("MySchool portal check failed: portal 502");
+        var saved = Assert.Single(_saves); // remembered, so the next hourly failure stays quiet
+        Assert.Equal(Now, saved.SetupFailurePingedAt);
+        Assert.Null(saved.ConnectedNotifiedAt);
+    }
+
+    [Fact]
+    public async Task SetupRun_SecondFetchFailureOutsideThePingHour_StaysQuiet()
+    {
+        _portalState = new PortalStateEntity { SetupFailurePingedAt = Now.AddHours(-1) };
+        GivenFetchThrows(new HttpRequestException("portal 502"));
+
+        await Run(CreateFunction(now: Now));
+
+        await _notifications.DidNotReceiveWithAnyArgs().SendErrorAsync(default!);
+        Assert.Empty(_saves);
+    }
+
+    [Fact]
+    public async Task SetupRun_LaterFetchFailureAtThePingHour_StillPingsWithoutSaving()
+    {
+        _portalState = new PortalStateEntity { SetupFailurePingedAt = Now.AddDays(-1) };
+        GivenFetchThrows(new HttpRequestException("portal 502"));
+
+        await Run(CreateFunction(now: PingHour));
+
+        await _notifications.Received(1).SendErrorAsync("MySchool portal check failed: portal 502");
+        Assert.Empty(_saves);
     }
 
     [Fact]

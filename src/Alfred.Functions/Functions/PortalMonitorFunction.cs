@@ -113,10 +113,19 @@ public class PortalMonitorFunction
         catch (Exception ex)
         {
             _logger.LogError(ex, "PortalMonitor: couldn't read the portal");
-            // Until the portal has been read successfully once (setup), every failure pings —
-            // otherwise a broken first run would stay silent until the next morning
-            if (now.UtcDateTime.Hour == ErrorPingHourUtc || state.ConnectedNotifiedAt is null)
+            // Until the portal has been read successfully once (setup), the first failure pings
+            // straight away — otherwise a broken first run would stay silent until the next
+            // morning; a failure that persists then falls back to the once-a-day ping
+            var firstSetupFailure = state.ConnectedNotifiedAt is null && state.SetupFailurePingedAt is null;
+            if (now.UtcDateTime.Hour == ErrorPingHourUtc || firstSetupFailure)
+            {
                 await _notificationService.SendErrorAsync($"MySchool portal check failed: {ex.Message}");
+                if (firstSetupFailure)
+                {
+                    state.SetupFailurePingedAt = now;
+                    await _stateService.SavePortalStateAsync(state);
+                }
+            }
             return;
         }
 
