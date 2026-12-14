@@ -212,6 +212,158 @@ public class GmailReaderServiceApiTests
         Assert.Equal(oldestDate.ToUnixTimeSeconds(), ExtractAfterEpoch(query));
     }
 
+    // ---- School-year rescan batching ----
+
+    private static readonly DateTimeOffset RescanWindowStart = new(2026, 8, 31, 22, 0, 0, TimeSpan.Zero);
+
+    private void RouteRescanWindow()
+    {
+        foreach (var id in new[] { "m-1", "m-2", "m-3", "m-4" })
+            _http.Route($"GET /gmail/v1/users/me/messages/{id}", FullMessageJson(id, "t-" + id, subject: "Subject " + id));
+        // Gmail order: newest first
+        _http.Route("GET /gmail/v1/users/me/messages",
+            ListJson(null, ("m-4", "t-m-4"), ("m-3", "t-m-3"), ("m-2", "t-m-2"), ("m-1", "t-m-1")));
+        // A rescan only re-reads mail the normal path has already handled
+        _state.IsEmailProcessedAsync(Arg.Any<string>()).Returns(true);
+    }
+
+    [Fact]
+    public async Task GetSchoolRescanBatch_FromTheStart_WalksOldestFirstUpToTheBatchSize()
+    {
+        RouteRescanWindow();
+
+        var batch = await CreateReader().GetSchoolRescanBatchAsync(RescanWindowStart, afterMessageId: null, batchSize: 2);
+
+        Assert.Equal(new[] { "m-1", "m-2" }, batch.Emails.Select(e => e.MessageId).ToArray());
+        Assert.Equal("Subject m-1", batch.Emails[0].Subject);
+        Assert.Equal("m-2", batch.LastMessageId);
+        Assert.True(batch.HasMore);
+        Assert.Empty(_http.RequestsTo("/messages/m-3"));
+        Assert.Empty(_http.RequestsTo("/messages/m-4"));
+
+        // Only the scanned slice is checked against state — nothing past the batch
+        await _state.Received(1).IsEmailProcessedAsync("m-1");
+        await _state.Received(1).IsEmailProcessedAsync("m-2");
+        await _state.DidNotReceive().IsEmailProcessedAsync("m-3");
+
+        var query = ListQuery();
+        Assert.Contains("from:noreply@myschoolmanagement.com", query);
+        Assert.DoesNotContain("is:unread", query);
+        Assert.Equal(RescanWindowStart.ToUnixTimeSeconds(), ExtractAfterEpoch(query));
+    }
+
+    [Fact]
+    public async Task GetSchoolRescanBatch_ResumesAfterTheCursorAndReportsTheEnd()
+    {
+        RouteRescanWindow();
+
+        var batch = await CreateReader().GetSchoolRescanBatchAsync(RescanWindowStart, afterMessageId: "m-2", batchSize: 4);
+
+        Assert.Equal(new[] { "m-3", "m-4" }, batch.Emails.Select(e => e.MessageId).ToArray());
+        Assert.Equal("m-4", batch.LastMessageId);
+        Assert.False(batch.HasMore);
+        Assert.Empty(_http.RequestsTo("/messages/m-1"));
+        Assert.Empty(_http.RequestsTo("/messages/m-2"));
+    }
+
+    [Fact]
+    public async Task GetSchoolRescanBatch_BatchEndingExactlyAtTheLastEmail_HasNoMore()
+    {
+        RouteRescanWindow();
+
+        var batch = await CreateReader().GetSchoolRescanBatchAsync(RescanWindowStart, afterMessageId: "m-2", batchSize: 2);
+
+        Assert.Equal(new[] { "m-3", "m-4" }, batch.Emails.Select(e => e.MessageId).ToArray());
+        Assert.False(batch.HasMore);
+    }
+
+    [Fact]
+    public async Task GetSchoolRescanBatch_CursorAtTheNewestEmail_IsAnEmptyFinalBatch()
+    {
+        RouteRescanWindow();
+
+        var batch = await CreateReader().GetSchoolRescanBatchAsync(RescanWindowStart, afterMessageId: "m-4", batchSize: 4);
+
+        Assert.Empty(batch.Emails);
+        Assert.Equal("m-4", batch.LastMessageId); // cursor stays put
+        Assert.False(batch.HasMore);
+    }
+
+    [Fact]
+    public async Task GetSchoolRescanBatch_CursorNoLongerInTheWindow_EndsTheSweepInsteadOfRestarting()
+    {
+        RouteRescanWindow();
+
+        var batch = await CreateReader().GetSchoolRescanBatchAsync(RescanWindowStart, afterMessageId: "deleted-email", batchSize: 4);
+
+        Assert.Empty(batch.Emails);
+        Assert.Equal("deleted-email", batch.LastMessageId);
+        Assert.False(batch.HasMore);
+        // Nothing re-read from the start
+        Assert.DoesNotContain(_http.Requests, r => r.Path.Contains("/messages/m-", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task GetSchoolRescanBatch_FollowsPageTokensAcrossTheWholeWindow()
+    {
+        _http.EnqueueJson(ListJson("page-2", ("m-2", "t2")));
+        _http.EnqueueJson(ListJson(null, ("m-1", "t1")));
+        _http.Route("GET /gmail/v1/users/me/messages/m-1", FullMessageJson("m-1", "t1"));
+        _state.IsEmailProcessedAsync(Arg.Any<string>()).Returns(true);
+
+        var batch = await CreateReader().GetSchoolRescanBatchAsync(RescanWindowStart, afterMessageId: null, batchSize: 1);
+
+        // The oldest email lives on the second page, so both pages must be read first
+        Assert.Equal("m-1", Assert.Single(batch.Emails).MessageId);
+        Assert.True(batch.HasMore);
+        var secondList = _http.Requests
+            .Where(r => r.Path.EndsWith("/users/me/messages", StringComparison.Ordinal))
+            .ElementAt(1);
+        Assert.Equal("page-2", System.Web.HttpUtility.ParseQueryString(secondList.Query)["pageToken"]);
+    }
+
+    [Fact]
+    public async Task GetSchoolRescanBatch_UnprocessedEmail_IsLeftToTheNormalPathWithoutBeingFetched()
+    {
+        RouteRescanWindow();
+        // m-2 just arrived (or failed earlier): the rescan never alerts, so it must not swallow it
+        _state.IsEmailProcessedAsync("m-2").Returns(false);
+
+        var batch = await CreateReader().GetSchoolRescanBatchAsync(RescanWindowStart, afterMessageId: null, batchSize: 3);
+
+        Assert.Equal(new[] { "m-1", "m-3" }, batch.Emails.Select(e => e.MessageId).ToArray());
+        Assert.Empty(_http.RequestsTo("/messages/m-2"));
+        // The cursor and HasMore still follow the scanned slice, skipped email included
+        Assert.Equal("m-3", batch.LastMessageId);
+        Assert.True(batch.HasMore);
+    }
+
+    [Fact]
+    public async Task GetSchoolRescanBatch_SliceEndingOnAnUnprocessedEmail_StillAdvancesPastIt()
+    {
+        RouteRescanWindow();
+        _state.IsEmailProcessedAsync("m-4").Returns(false);
+
+        var batch = await CreateReader().GetSchoolRescanBatchAsync(RescanWindowStart, afterMessageId: "m-2", batchSize: 4);
+
+        Assert.Equal("m-3", Assert.Single(batch.Emails).MessageId);
+        Assert.Equal("m-4", batch.LastMessageId);
+        Assert.False(batch.HasMore);
+        Assert.Empty(_http.RequestsTo("/messages/m-4"));
+    }
+
+    [Fact]
+    public async Task GetSchoolRescanBatch_EmptyWindow_IsAnEmptyFinalBatch()
+    {
+        _http.Route("GET /gmail/v1/users/me/messages", ListJson(null));
+
+        var batch = await CreateReader().GetSchoolRescanBatchAsync(RescanWindowStart, afterMessageId: null, batchSize: 4);
+
+        Assert.Empty(batch.Emails);
+        Assert.Null(batch.LastMessageId);
+        Assert.False(batch.HasMore);
+    }
+
     // ---- On-demand search and read ----
 
     [Fact]

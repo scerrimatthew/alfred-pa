@@ -24,7 +24,9 @@ public class TableStorageStateServiceTests
     private readonly List<SuppressionRuleEntity> _suppressionRules = [];
     private readonly List<AttentionRuleEntity> _attentionRules = [];
     private readonly List<CalendarEventEntity> _calendarEvents = [];
-    private readonly List<BackfillStateEntity> _backfillState = [];
+    // The BackfillState table holds the personal backfill marker and the school-rescan
+    // marker under different keys, so both shapes share one backing store
+    private readonly List<ITableEntity> _backfillTable = [];
     private readonly List<NewsRuleEntity> _newsRules = [];
     private readonly List<UserFactEntity> _userFacts = [];
     private readonly List<ReportedNewsEntity> _reportedNews = [];
@@ -48,7 +50,9 @@ public class TableStorageStateServiceTests
         var suppressionRulesClient = CreateTableClient(_suppressionRules);
         var attentionRulesClient = CreateTableClient(_attentionRules);
         var calendarEventsClient = CreateTableClient(_calendarEvents);
-        var backfillStateClient = CreateTableClient(_backfillState);
+        var backfillStateClient = Substitute.For<TableClient>();
+        ConfigureStore<BackfillStateEntity>(backfillStateClient, _backfillTable);
+        ConfigureStore<SchoolRescanStateEntity>(backfillStateClient, _backfillTable);
         var newsRulesClient = CreateTableClient(_newsRules);
         var userFactsClient = CreateTableClient(_userFacts);
         var reportedNewsClient = CreateTableClient(_reportedNews);
@@ -907,6 +911,82 @@ public class TableStorageStateServiceTests
 
         await _service.ClearBackfillStateAsync();
         Assert.Null(await _service.GetBackfillStateAsync());
+    }
+
+    // ---- School rescan marker ----
+
+    [Fact]
+    public async Task SchoolRescanState_SaveGetClearRoundTrip()
+    {
+        Assert.Null(await _service.GetSchoolRescanStateAsync());
+
+        var state = new SchoolRescanStateEntity
+        {
+            WindowStart = new DateTimeOffset(2026, 8, 31, 22, 0, 0, TimeSpan.Zero),
+            RequestedAt = new DateTimeOffset(2026, 12, 14, 9, 0, 0, TimeSpan.Zero),
+            LastMessageId = "m-42",
+            ProcessedCount = 17
+        };
+        await _service.SaveSchoolRescanStateAsync(state);
+
+        var loaded = await _service.GetSchoolRescanStateAsync();
+        Assert.NotNull(loaded);
+        Assert.Equal(state.WindowStart, loaded.WindowStart);
+        Assert.Equal("m-42", loaded.LastMessageId);
+        Assert.Equal(17, loaded.ProcessedCount);
+
+        await _service.ClearSchoolRescanStateAsync();
+        Assert.Null(await _service.GetSchoolRescanStateAsync());
+    }
+
+    [Fact]
+    public async Task SchoolRescanState_SavingAgainReplacesTheSingleRow()
+    {
+        await _service.SaveSchoolRescanStateAsync(new SchoolRescanStateEntity { LastMessageId = "m-1", ProcessedCount = 4 });
+        await _service.SaveSchoolRescanStateAsync(new SchoolRescanStateEntity { LastMessageId = "m-5", ProcessedCount = 8 });
+
+        Assert.Single(_backfillTable);
+        var loaded = await _service.GetSchoolRescanStateAsync();
+        Assert.Equal("m-5", loaded!.LastMessageId);
+        Assert.Equal(8, loaded.ProcessedCount);
+    }
+
+    [Fact]
+    public async Task SchoolRescanState_ClearWhenNothingIsRunning_IsANoOp()
+    {
+        await _service.ClearSchoolRescanStateAsync(); // the table answers 404; must not throw
+
+        Assert.Null(await _service.GetSchoolRescanStateAsync());
+    }
+
+    [Fact]
+    public async Task SchoolRescanAndBackfillMarkers_ShareTheTableWithoutClobberingEachOther()
+    {
+        await _service.SaveBackfillStateAsync(new BackfillStateEntity { ProcessedCount = 3 });
+        await _service.SaveSchoolRescanStateAsync(new SchoolRescanStateEntity { ProcessedCount = 9 });
+
+        Assert.Equal(2, _backfillTable.Count);
+
+        await _service.ClearSchoolRescanStateAsync();
+        Assert.Null(await _service.GetSchoolRescanStateAsync());
+        Assert.Equal(3, (await _service.GetBackfillStateAsync())!.ProcessedCount);
+
+        await _service.SaveSchoolRescanStateAsync(new SchoolRescanStateEntity { ProcessedCount = 9 });
+        await _service.ClearBackfillStateAsync();
+        Assert.Null(await _service.GetBackfillStateAsync());
+        Assert.Equal(9, (await _service.GetSchoolRescanStateAsync())!.ProcessedCount);
+    }
+
+    [Fact]
+    public async Task MarkEmailProcessed_WithProcessedAt_BackdatesTheSchoolRow()
+    {
+        var received = new DateTimeOffset(2026, 9, 15, 7, 30, 0, TimeSpan.Zero);
+
+        await _service.MarkEmailProcessedAsync("m1", "Weekly plan", "School", "summary", threadId: "t1", processedAt: received);
+
+        var row = Assert.Single(_processedEmails);
+        Assert.Equal("emails", row.PartitionKey); // the school partition
+        Assert.Equal(received, row.ProcessedAt);
     }
 
     // ---- ETF watchlist ----

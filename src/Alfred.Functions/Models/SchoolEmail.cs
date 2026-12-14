@@ -31,3 +31,7 @@ public enum LinkedDocumentSource
     EmailAttachment,
     BodyLink
 }
+
+// One batch of a school-year rescan: the parsed emails, the id of the last message
+// scanned (the next batch's cursor), and whether the window holds more after it
+public record SchoolRescanBatch(List<SchoolEmail> Emails, string? LastMessageId, bool HasMore);

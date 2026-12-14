@@ -62,8 +62,8 @@ public class TableStorageStateService : IStateService
         }
     }
 
-    public Task MarkEmailProcessedAsync(string messageId, string subject, string senderName, string summary, string? homework = null, string? category = null, string? threadId = null) =>
-        MarkProcessedAsync(SchoolPartition, messageId, subject, senderName, summary, homework, category, suppressed: false, threadId);
+    public Task MarkEmailProcessedAsync(string messageId, string subject, string senderName, string summary, string? homework = null, string? category = null, string? threadId = null, DateTimeOffset? processedAt = null) =>
+        MarkProcessedAsync(SchoolPartition, messageId, subject, senderName, summary, homework, category, suppressed: false, threadId, processedAt: processedAt);
 
     public Task MarkPersonalEmailProcessedAsync(string messageId, string subject, string senderName, string summary, string? category = null, bool suppressed = false, string? threadId = null, string? senderEmail = null, bool needsReply = false, DateTimeOffset? processedAt = null) =>
         MarkProcessedAsync(PersonalPartition, messageId, subject, senderName, summary, homework: null, category, suppressed, threadId, senderEmail, needsReply, processedAt);
@@ -319,6 +319,47 @@ public class TableStorageStateService : IStateService
         {
             await tableClient.DeleteEntityAsync(RulesPartition, ruleId);
             _logger.LogInformation("Deleted suppression rule {RuleId}", ruleId);
+        }
+        catch (RequestFailedException ex) when (ex.Status == 404)
+        {
+            // Already gone, ignore
+        }
+    }
+
+    // The school rescan marker shares the BackfillState table under its own keys
+    private static readonly string RescanPartition = new SchoolRescanStateEntity().PartitionKey;
+    private static readonly string RescanRowKey = new SchoolRescanStateEntity().RowKey;
+
+    public async Task<SchoolRescanStateEntity?> GetSchoolRescanStateAsync()
+    {
+        var tableClient = _tableServiceClient.GetTableClient(BackfillStateTable);
+        await tableClient.CreateIfNotExistsAsync();
+
+        try
+        {
+            return (await tableClient.GetEntityAsync<SchoolRescanStateEntity>(RescanPartition, RescanRowKey)).Value;
+        }
+        catch (RequestFailedException ex) when (ex.Status == 404)
+        {
+            return null;
+        }
+    }
+
+    public async Task SaveSchoolRescanStateAsync(SchoolRescanStateEntity entity)
+    {
+        var tableClient = _tableServiceClient.GetTableClient(BackfillStateTable);
+        await tableClient.CreateIfNotExistsAsync();
+        await tableClient.UpsertEntityAsync(entity);
+    }
+
+    public async Task ClearSchoolRescanStateAsync()
+    {
+        var tableClient = _tableServiceClient.GetTableClient(BackfillStateTable);
+        await tableClient.CreateIfNotExistsAsync();
+
+        try
+        {
+            await tableClient.DeleteEntityAsync(RescanPartition, RescanRowKey);
         }
         catch (RequestFailedException ex) when (ex.Status == 404)
         {

@@ -152,6 +152,18 @@ public class TelegramWebhookFunction
                 return req.CreateResponse(System.Net.HttpStatusCode.OK);
             }
 
+            // "/school-rescan" (or "/school_rescan", the form Telegram's command menu allows)
+            var rescanMatch = System.Text.RegularExpressions.Regex.Match(
+                question.TrimStart(),
+                @"^/school[-_]rescan(?:@\S+)?(?:\s+(?<arg>.*))?$",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase
+                    | System.Text.RegularExpressions.RegexOptions.Singleline);
+            if (isPersonalChat && rescanMatch.Success)
+            {
+                await HandleSchoolRescanCommandAsync(chatId, rescanMatch.Groups["arg"].Value.Trim());
+                return req.CreateResponse(System.Net.HttpStatusCode.OK);
+            }
+
             // "/ai-news", "/ai-news <topic>", the underscore form "/ai_news" (the only
             // shape Telegram's command menu can register — hyphens aren't allowed there),
             // and "@BotName" mentions — but not prefixed words like "/ai-newsy"
@@ -565,6 +577,126 @@ public class TelegramWebhookFunction
             + "(roughly every 30 minutes), categorizing, labeling, and picking up future deadlines. "
             + "No notifications along the way; I'll message you once when it's done. "
             + "Anything already processed is skipped automatically.");
+    }
+
+    // "/school-rescan" is for after Valentina moves up a year. Bare, it previews the
+    // upcoming school-calendar events Alfred created whose titles name only other year
+    // groups (e.g. "Outing: Zoo Year 1" once she's in Year 2 — whole-school, joint
+    // "Years 1 & 2" and open-ended "Year 1 onwards" events stay). "/school-rescan confirm"
+    // deletes those, then starts a quiet sweep that re-reads this school year's school
+    // emails under the current year-group prompt, in batches on each EmailMonitor run.
+    // Only events provably created by Alfred (CalendarEvents mapping for that exact
+    // title/date pointing at that event id) are ever deleted — never hand-added ones.
+    private async Task HandleSchoolRescanCommandAsync(long chatId, string argument)
+    {
+        var maltaTz = TimeZoneInfo.FindSystemTimeZoneById("Europe/Malta");
+
+        if (argument.Equals("cancel", StringComparison.OrdinalIgnoreCase)
+            || argument.Equals("stop", StringComparison.OrdinalIgnoreCase))
+        {
+            await _stateService.ClearSchoolRescanStateAsync();
+            await _notificationService.SendMessageAsync(chatId, "School rescan cancelled — anything already added stays.");
+            return;
+        }
+
+        if (argument.Equals("status", StringComparison.OrdinalIgnoreCase))
+        {
+            var current = await _stateService.GetSchoolRescanStateAsync();
+            await _notificationService.SendMessageAsync(chatId, current is null
+                ? "No school rescan is running."
+                : $"School rescan running — {current.ProcessedCount} school emails re-read so far, since "
+                    + $"{TimeZoneInfo.ConvertTime(current.WindowStart, maltaTz):d MMM yyyy}.");
+            return;
+        }
+
+        var confirm = argument.Equals("confirm", StringComparison.OrdinalIgnoreCase);
+        if (argument.Length > 0 && !confirm)
+        {
+            await _notificationService.SendMessageAsync(chatId,
+                "Usage: /school-rescan (preview), /school-rescan confirm, /school-rescan status, or /school-rescan cancel.");
+            return;
+        }
+
+        var todayMalta = TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow, maltaTz).Date;
+        var startOfToday = new DateTimeOffset(todayMalta, maltaTz.GetUtcOffset(todayMalta));
+        // Over the summer break she's about to move up: next year's events (which the
+        // summarizer keeps during July/August) are hers, the finished year's are not
+        var planningDate = SchoolProfile.PlanningDate(todayMalta);
+        var yearGroup = SchoolProfile.YearGroup(planningDate);
+        var yearLabel = SchoolProfile.YearAndClass(planningDate);
+
+        var upcoming = await _calendarService.GetSchoolEventsAsync(startOfToday, startOfToday.AddMonths(13));
+        var stale = new List<(Google.Apis.Calendar.v3.Data.Event Event, string Hash, string Label)>();
+        foreach (var ev in upcoming)
+        {
+            var title = ev.Summary ?? "";
+            if (!SchoolProfile.IsForOtherYearGroupsOnly(title, yearGroup)) continue;
+
+            DateTime? date = ev.Start?.DateTimeDateTimeOffset is { } dt
+                ? TimeZoneInfo.ConvertTime(dt, maltaTz).Date
+                : DateTime.TryParse(ev.Start?.Date, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out var d) ? d : null;
+            if (date is null) continue;
+
+            // Alfred's own events only: the mapping for this exact title/date must point at this event
+            var hash = GoogleCalendarService.ComputeHash($"{title}_{date.Value:yyyy-MM-dd}");
+            var mapping = await _stateService.GetCalendarEventMappingAsync(hash);
+            if (mapping is null || mapping.GoogleEventId != ev.Id) continue;
+
+            stale.Add((ev, hash, $"{date.Value:ddd d MMM}: {System.Net.WebUtility.HtmlEncode(title)}"));
+        }
+
+        var windowStartDate = SchoolProfile.SchoolYearStart(todayMalta);
+
+        if (!confirm)
+        {
+            var preview = new System.Text.StringBuilder();
+            preview.Append(stale.Count == 0
+                ? $"No upcoming school events from Alfred are specific to other year groups — nothing to clear for {yearLabel}.\n"
+                : $"These {stale.Count} upcoming school event(s) Alfred added aren't for {yearLabel} and would be removed:\n"
+                    + string.Join("\n", stale.Select(x => $"• {x.Label}")) + "\n");
+            preview.Append($"\nI'd then quietly re-read this school year's school emails (since {windowStartDate:d MMM yyyy}) "
+                + "to add any missing upcoming events. Events you added by hand are never touched.\n\n"
+                + "Send <b>/school-rescan confirm</b> to go ahead.");
+            await _notificationService.SendMessageAsync(chatId, preview.ToString());
+            return;
+        }
+
+        var deleted = new List<string>();
+        var failed = new List<string>();
+        foreach (var (ev, hash, label) in stale)
+        {
+            try
+            {
+                await _calendarService.DeleteSchoolEventAsync(ev.Id);
+                await _stateService.DeleteCalendarEventMappingAsync(hash);
+                deleted.Add(label);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to delete school event {EventId} ({Title})", ev.Id, ev.Summary);
+                failed.Add(label);
+            }
+        }
+
+        // Start (or restart from the beginning) the quiet re-read of this school year
+        await _stateService.SaveSchoolRescanStateAsync(new Models.SchoolRescanStateEntity
+        {
+            WindowStart = new DateTimeOffset(windowStartDate, maltaTz.GetUtcOffset(windowStartDate)),
+            RequestedAt = DateTimeOffset.UtcNow,
+        });
+
+        var reply = new System.Text.StringBuilder();
+        reply.Append(deleted.Count == 0
+            ? $"Nothing to clear for {yearLabel}.\n"
+            : $"🧹 Removed {deleted.Count} upcoming school event(s) not for {yearLabel} (they're in Google Calendar's bin for 30 days):\n"
+                + string.Join("\n", deleted.Select(l => $"• {l}")) + "\n");
+        if (failed.Count > 0)
+            reply.Append($"⚠️ Couldn't remove {failed.Count}:\n" + string.Join("\n", failed.Select(l => $"• {l}")) + "\n");
+        reply.Append($"\nNow re-reading this school year's school emails (since {windowStartDate:d MMM yyyy}) a few at a time, "
+            + "roughly every 30 minutes, to add any missing upcoming events. No alerts along the way — I'll message you when it's done, "
+            + "listing anything I added.");
+
+        await _notificationService.SendMessageAsync(chatId, reply.ToString());
     }
 
     // "/news" runs the AI-news research on demand; "/news <topic>" makes it a targeted

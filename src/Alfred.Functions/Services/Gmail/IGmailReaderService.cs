@@ -15,5 +15,6 @@ public interface IGmailReaderService
     Task<bool> HasRepliedAsync(string threadId, string messageId);
     Task SendUnsubscribeEmailAsync(string toAddress, string? subject);
     Task<List<SchoolEmail>> GetBackfillBatchAsync(DateTimeOffset oldestDate, int batchSize);
+    Task<SchoolRescanBatch> GetSchoolRescanBatchAsync(DateTimeOffset windowStart, string? afterMessageId, int batchSize);
     Task LabelWithoutMarkingReadAsync(string messageId, string labelPath);
 }

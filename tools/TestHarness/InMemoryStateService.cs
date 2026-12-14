@@ -12,7 +12,7 @@ public class InMemoryStateService : IStateService
     public Task<bool> IsEmailProcessedAsync(string messageId) =>
         Task.FromResult(_emails.ContainsKey(messageId));
 
-    public Task MarkEmailProcessedAsync(string messageId, string subject, string senderName, string summary, string? homework = null, string? category = null, string? threadId = null)
+    public Task MarkEmailProcessedAsync(string messageId, string subject, string senderName, string summary, string? homework = null, string? category = null, string? threadId = null, DateTimeOffset? processedAt = null)
     {
         _emails[messageId] = new ProcessedEmailEntity
         {
@@ -22,7 +22,7 @@ public class InMemoryStateService : IStateService
             Summary = summary,
             Homework = homework,
             Category = category,
-            ProcessedAt = DateTimeOffset.UtcNow
+            ProcessedAt = processedAt ?? DateTimeOffset.UtcNow
         };
         Console.WriteLine($"  [State] Marked as processed: {subject}");
         return Task.CompletedTask;
@@ -64,6 +64,22 @@ public class InMemoryStateService : IStateService
     public Task ClearBackfillStateAsync()
     {
         _backfillState = null;
+        return Task.CompletedTask;
+    }
+
+    private SchoolRescanStateEntity? _schoolRescanState;
+
+    public Task<SchoolRescanStateEntity?> GetSchoolRescanStateAsync() => Task.FromResult(_schoolRescanState);
+
+    public Task SaveSchoolRescanStateAsync(SchoolRescanStateEntity entity)
+    {
+        _schoolRescanState = entity;
+        return Task.CompletedTask;
+    }
+
+    public Task ClearSchoolRescanStateAsync()
+    {
+        _schoolRescanState = null;
         return Task.CompletedTask;
     }
 

@@ -42,6 +42,24 @@ public class GoogleCalendarService : ICalendarService
     public Task ProcessEventsAsync(List<CalendarEventInfo> events, string emailId) =>
         ProcessEventsCoreAsync(events, emailId, _alfredOptions.SharedCalendarId, tagAsAlfred: false);
 
+    // School-rescan mode: only Create actions (replaying an old email's updates or
+    // deletions could clobber later changes), deduped as usual. Returns what was added.
+    public async Task<List<CalendarEventInfo>> CreateSchoolEventsAsync(List<CalendarEventInfo> events, string emailId)
+    {
+        var created = new List<CalendarEventInfo>();
+        var toCreate = events.Where(e => e.Action == CalendarEventAction.Create).ToList();
+        if (toCreate.Count == 0) return created;
+
+        var calendarService = CreateCalendarService();
+        foreach (var eventInfo in toCreate)
+        {
+            eventInfo.SubjectHash = ComputeHash($"{eventInfo.Title}_{eventInfo.Date:yyyy-MM-dd}");
+            if (await CreateEventAsync(calendarService, eventInfo, emailId, _alfredOptions.SharedCalendarId, tagAsAlfred: false))
+                created.Add(eventInfo);
+        }
+        return created;
+    }
+
     public Task ProcessPersonalEventsAsync(List<CalendarEventInfo> events, string emailId) =>
         ProcessEventsCoreAsync(events, emailId, _alfredOptions.PersonalCalendarId, tagAsAlfred: true);
 
@@ -190,6 +208,38 @@ public class GoogleCalendarService : ICalendarService
         return ev.Summary ?? "event";
     }
 
+    // Every event on the shared school calendar in [from, to), paging past the 250-per-page cap
+    public async Task<List<Event>> GetSchoolEventsAsync(DateTimeOffset from, DateTimeOffset to)
+    {
+        var calendarService = CreateCalendarService();
+        var events = new List<Event>();
+        string? pageToken = null;
+        do
+        {
+            var request = calendarService.Events.List(_alfredOptions.SharedCalendarId);
+            request.TimeMinDateTimeOffset = from;
+            request.TimeMaxDateTimeOffset = to;
+            request.OrderBy = EventsResource.ListRequest.OrderByEnum.StartTime;
+            request.SingleEvents = true;
+            request.MaxResults = 250;
+            request.PageToken = pageToken;
+
+            var response = await request.ExecuteAsync();
+            if (response.Items is not null)
+                events.AddRange(response.Items);
+            pageToken = response.NextPageToken;
+        } while (pageToken is not null);
+
+        return events;
+    }
+
+    public async Task DeleteSchoolEventAsync(string eventId)
+    {
+        var calendarService = CreateCalendarService();
+        await calendarService.Events.Delete(_alfredOptions.SharedCalendarId, eventId).ExecuteAsync();
+        _logger.LogInformation("Deleted school event {EventId}", eventId);
+    }
+
     private async Task<Event> GetAlfredEventOrThrowAsync(CalendarService calendarService, string eventId)
     {
         var ev = await calendarService.Events.Get(_alfredOptions.PersonalCalendarId, eventId).ExecuteAsync();
@@ -204,14 +254,15 @@ public class GoogleCalendarService : ICalendarService
         return ev;
     }
 
-    private async Task CreateEventAsync(CalendarService calendarService, CalendarEventInfo eventInfo, string emailId, string calendarId, bool tagAsAlfred)
+    // True when a new event was inserted, false when a duplicate was skipped
+    private async Task<bool> CreateEventAsync(CalendarService calendarService, CalendarEventInfo eventInfo, string emailId, string calendarId, bool tagAsAlfred)
     {
         // Check state table first
         var existing = await _stateService.GetCalendarEventMappingAsync(eventInfo.SubjectHash!);
         if (existing is not null)
         {
             _logger.LogInformation("Calendar event already exists in state for {Title}, skipping", eventInfo.Title);
-            return;
+            return false;
         }
 
         // Check Google Calendar directly for duplicates on the same date
@@ -219,7 +270,7 @@ public class GoogleCalendarService : ICalendarService
         {
             _logger.LogInformation("Similar calendar event already exists on {Date} for {Title}, skipping",
                 eventInfo.Date, eventInfo.Title);
-            return;
+            return false;
         }
 
         var calendarEvent = BuildCalendarEvent(eventInfo, tagAsAlfred);
@@ -232,6 +283,7 @@ public class GoogleCalendarService : ICalendarService
             new DateTimeOffset(eventInfo.Date));
 
         _logger.LogInformation("Created calendar event: {Title} on {Date}", eventInfo.Title, eventInfo.Date);
+        return true;
     }
 
     private async Task<bool> HasExistingCalendarEventAsync(CalendarService calendarService, CalendarEventInfo eventInfo, string calendarId)

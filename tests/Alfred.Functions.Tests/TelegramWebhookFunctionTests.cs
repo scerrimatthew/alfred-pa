@@ -571,6 +571,328 @@ public class TelegramWebhookFunctionTests
             "/backfill 30", Arg.Any<List<ProcessedEmailEntity>>(), Arg.Any<List<Event>>(), Arg.Any<List<ChatTurnEntity>>());
     }
 
+    // ---- /school-rescan command ----
+
+    private static readonly TimeZoneInfo MaltaTz = TimeZoneInfo.FindSystemTimeZoneById("Europe/Malta");
+
+    private static DateTime TodayMalta() => TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow, MaltaTz).Date;
+
+    private static Event AllDaySchoolEvent(string id, string summary, string date = "2100-05-10") =>
+        new() { Id = id, Summary = summary, Start = new EventDateTime { Date = date } };
+
+    private void SetUpSchoolEvents(params Event[] events) =>
+        _calendar.GetSchoolEventsAsync(Arg.Any<DateTimeOffset>(), Arg.Any<DateTimeOffset>()).Returns(events.ToList());
+
+    [Theory]
+    [InlineData("/school-rescan status")]
+    [InlineData("/school_rescan status")]
+    [InlineData("/School-Rescan STATUS")]
+    [InlineData("/school_rescan@AlfredBot status")]
+    public async Task SchoolRescanStatus_WithoutARunningSweep_SaysSo(string command)
+    {
+        _state.GetSchoolRescanStateAsync().Returns((SchoolRescanStateEntity?)null);
+
+        await RunAsync(MessageUpdate(PersonalChatId, UserId, command));
+
+        await _notifications.Received(1).SendMessageAsync(PersonalChatId, "No school rescan is running.");
+        await _state.DidNotReceiveWithAnyArgs().SaveSchoolRescanStateAsync(default!);
+    }
+
+    [Fact]
+    public async Task SchoolRescanStatus_WithARunningSweep_ReportsProgress()
+    {
+        _state.GetSchoolRescanStateAsync().Returns(new SchoolRescanStateEntity
+        {
+            WindowStart = new DateTimeOffset(2026, 9, 1, 0, 0, 0, TimeSpan.FromHours(2)),
+            ProcessedCount = 12
+        });
+
+        await RunAsync(MessageUpdate(PersonalChatId, UserId, "/school-rescan status"));
+
+        await _notifications.Received(1).SendMessageAsync(
+            PersonalChatId, Arg.Is<string>(m => m.Contains("School rescan running") && m.Contains("12 school emails")));
+    }
+
+    [Theory]
+    [InlineData("/school-rescan cancel")]
+    [InlineData("/school_rescan stop")]
+    [InlineData("/school-rescan CANCEL")]
+    public async Task SchoolRescanCancel_ClearsTheMarkerWithoutTouchingTheCalendar(string command)
+    {
+        await RunAsync(MessageUpdate(PersonalChatId, UserId, command));
+
+        await _state.Received(1).ClearSchoolRescanStateAsync();
+        await _notifications.Received(1).SendMessageAsync(
+            PersonalChatId, Arg.Is<string>(m => m.StartsWith("School rescan cancelled")));
+        await _calendar.DidNotReceiveWithAnyArgs().GetSchoolEventsAsync(default, default);
+        await _state.DidNotReceiveWithAnyArgs().SaveSchoolRescanStateAsync(default!);
+    }
+
+    [Theory]
+    [InlineData("/school-rescan now")]
+    [InlineData("/school-rescan 30")]
+    [InlineData("/school-rescan confirm please")]
+    public async Task SchoolRescanWithUnknownArgument_ShowsUsage(string command)
+    {
+        await RunAsync(MessageUpdate(PersonalChatId, UserId, command));
+
+        await _notifications.Received(1).SendMessageAsync(
+            PersonalChatId, Arg.Is<string>(m => m.StartsWith("Usage: /school-rescan")));
+        await _calendar.DidNotReceiveWithAnyArgs().GetSchoolEventsAsync(default, default);
+        await _calendar.DidNotReceiveWithAnyArgs().DeleteSchoolEventAsync(default!);
+        await _state.DidNotReceiveWithAnyArgs().SaveSchoolRescanStateAsync(default!);
+        await _state.DidNotReceive().ClearSchoolRescanStateAsync();
+    }
+
+    [Fact]
+    public async Task SchoolRescan_ListsUpcomingEventsFromStartOfTodayInMalta()
+    {
+        SetUpSchoolEvents();
+
+        await RunAsync(MessageUpdate(PersonalChatId, UserId, "/school-rescan"));
+
+        var call = _calendar.ReceivedCalls().Single(c => c.GetMethodInfo().Name == nameof(ICalendarService.GetSchoolEventsAsync));
+        var from = (DateTimeOffset)call.GetArguments()[0]!;
+        var to = (DateTimeOffset)call.GetArguments()[1]!;
+        var today = TodayMalta();
+        Assert.Equal(today, from.DateTime);                // midnight, Malta wall clock
+        Assert.Equal(MaltaTz.GetUtcOffset(today), from.Offset);
+        Assert.Equal(from.AddMonths(13), to);
+    }
+
+    // The year group the rescan plans for: next year's during July/August, else today's
+    private static DateTime PlanningDate() => SchoolProfile.PlanningDate(TodayMalta());
+
+    private static string HashFor(string title, DateTime date) =>
+        GoogleCalendarService.ComputeHash($"{title}_{date:yyyy-MM-dd}");
+
+    // Marks an event as Alfred-created: the CalendarEvents mapping for its title/date points at its id
+    private void MapAsAlfreds(string eventId, string title, DateTime date) =>
+        _state.GetCalendarEventMappingAsync(HashFor(title, date))
+            .Returns(new CalendarEventEntity { RowKey = HashFor(title, date), GoogleEventId = eventId, Title = title });
+
+    private string? _lastRescanReply;
+
+    private void CaptureReply() =>
+        _notifications.When(n => n.SendMessageAsync(PersonalChatId, Arg.Any<string>())).Do(ci => _lastRescanReply = ci.ArgAt<string>(1));
+
+    // A mix of candidates and non-candidates: only the first two are Alfred's other-year events
+    private (int Year, int Other) SetUpMixedSchoolCalendar()
+    {
+        var year = SchoolProfile.YearGroup(PlanningDate());
+        var other = year + 1;
+        SetUpSchoolEvents(
+            AllDaySchoolEvent("stale-allday", $"Outing: Zoo Year {other}", "2100-05-10"),
+            new Event
+            {
+                Id = "stale-timed",
+                Summary = $"Year {other} Bake & Sell",
+                // 23:30 UTC is already the next day in Malta
+                Start = new EventDateTime { DateTimeDateTimeOffset = new DateTimeOffset(2100, 5, 11, 23, 30, 0, TimeSpan.Zero) }
+            },
+            AllDaySchoolEvent("joint", $"Years {year} & {other} Sports Day"),
+            AllDaySchoolEvent("open-ended", $"Swimming (Year {year - 1} onwards)"),
+            AllDaySchoolEvent("whole-school", "Field Day"),
+            AllDaySchoolEvent("hers", $"Year {year} Mass"),
+            new Event { Id = "untitled", Summary = null, Start = new EventDateTime { Date = "2100-05-10" } },
+            // Hand-added by Matthew: no mapping at all
+            AllDaySchoolEvent("hand-added", $"Year {other} Piano Recital", "2100-05-20"),
+            // Same title/date as an Alfred mapping, but the mapping points at a different event
+            AllDaySchoolEvent("lookalike", $"Year {other} Choir", "2100-05-21"),
+            // No start at all: can't be dated, so can't be proven Alfred's
+            new Event { Id = "no-start", Summary = $"Year {other} Disco" });
+
+        MapAsAlfreds("stale-allday", $"Outing: Zoo Year {other}", new DateTime(2100, 5, 10));
+        MapAsAlfreds("stale-timed", $"Year {other} Bake & Sell", new DateTime(2100, 5, 12));
+        MapAsAlfreds("someone-else", $"Year {other} Choir", new DateTime(2100, 5, 21));
+        // Mappings exist for the non-candidates too, so only the title filter can exclude them
+        MapAsAlfreds("joint", $"Years {year} & {other} Sports Day", new DateTime(2100, 5, 10));
+        MapAsAlfreds("open-ended", $"Swimming (Year {year - 1} onwards)", new DateTime(2100, 5, 10));
+        MapAsAlfreds("hers", $"Year {year} Mass", new DateTime(2100, 5, 10));
+        return (year, other);
+    }
+
+    [Fact]
+    public async Task SchoolRescanPreview_ListsAlfredsOtherYearEventsWithoutDeletingOrStartingAnything()
+    {
+        var (_, other) = SetUpMixedSchoolCalendar();
+        CaptureReply();
+
+        await RunAsync(MessageUpdate(PersonalChatId, UserId, "/school-rescan"));
+
+        // A preview changes nothing
+        await _calendar.DidNotReceiveWithAnyArgs().DeleteSchoolEventAsync(default!);
+        await _state.DidNotReceiveWithAnyArgs().DeleteCalendarEventMappingAsync(default!);
+        await _state.DidNotReceiveWithAnyArgs().SaveSchoolRescanStateAsync(default!);
+
+        var reply = _lastRescanReply;
+        Assert.NotNull(reply);
+        Assert.Contains($"These 2 upcoming school event(s) Alfred added aren't for {SchoolProfile.YearAndClass(PlanningDate())} and would be removed", reply);
+        Assert.Contains($"• {new DateTime(2100, 5, 10):ddd d MMM}: Outing: Zoo Year {other}", reply);
+        // Timed events are dated in Malta time, and titles are HTML-escaped for Telegram
+        Assert.Contains($"• {new DateTime(2100, 5, 12):ddd d MMM}: Year {other} Bake &amp; Sell", reply);
+        Assert.DoesNotContain("Piano Recital", reply);
+        Assert.DoesNotContain("Choir", reply);
+        Assert.DoesNotContain("Disco", reply);
+        Assert.DoesNotContain("Sports Day", reply);
+        Assert.DoesNotContain("Swimming", reply);
+        Assert.Contains($"since {SchoolProfile.SchoolYearStart(TodayMalta()):d MMM yyyy}", reply);
+        Assert.Contains("/school-rescan confirm", reply);
+    }
+
+    [Fact]
+    public async Task SchoolRescanPreview_WithNothingToClear_SaysSoAndAsksForConfirmation()
+    {
+        SetUpSchoolEvents(AllDaySchoolEvent("whole-school", "Field Day"));
+
+        await RunAsync(MessageUpdate(PersonalChatId, UserId, "/school-rescan"));
+
+        await _state.DidNotReceiveWithAnyArgs().SaveSchoolRescanStateAsync(default!);
+        await _notifications.Received(1).SendMessageAsync(PersonalChatId, Arg.Is<string>(m =>
+            m.StartsWith("No upcoming school events from Alfred are specific to other year groups — "
+                + $"nothing to clear for {SchoolProfile.YearAndClass(PlanningDate())}")
+            && m.Contains("/school-rescan confirm")));
+    }
+
+    [Fact]
+    public async Task SchoolRescanConfirm_DeletesOnlyAlfredCreatedOtherYearEventsAndTheirMappings()
+    {
+        var (_, other) = SetUpMixedSchoolCalendar();
+        CaptureReply();
+
+        await RunAsync(MessageUpdate(PersonalChatId, UserId, "/school-rescan confirm"));
+
+        await _calendar.Received(1).DeleteSchoolEventAsync("stale-allday");
+        await _calendar.Received(1).DeleteSchoolEventAsync("stale-timed");
+        await _calendar.Received(2).DeleteSchoolEventAsync(Arg.Any<string>());
+        // Each deleted event's mapping goes too, so a re-read can recreate it if it is hers after all
+        await _state.Received(1).DeleteCalendarEventMappingAsync(HashFor($"Outing: Zoo Year {other}", new DateTime(2100, 5, 10)));
+        await _state.Received(1).DeleteCalendarEventMappingAsync(HashFor($"Year {other} Bake & Sell", new DateTime(2100, 5, 12)));
+        await _state.Received(2).DeleteCalendarEventMappingAsync(Arg.Any<string>());
+
+        var reply = _lastRescanReply;
+        Assert.NotNull(reply);
+        Assert.Contains($"Removed 2 upcoming school event(s) not for {SchoolProfile.YearAndClass(PlanningDate())}", reply);
+        Assert.Contains($"• {new DateTime(2100, 5, 12):ddd d MMM}: Year {other} Bake &amp; Sell", reply);
+        Assert.DoesNotContain("Couldn't remove", reply);
+        await _state.ReceivedWithAnyArgs(1).SaveSchoolRescanStateAsync(default!);
+    }
+
+    [Fact]
+    public async Task SchoolRescanConfirm_TimedEventMappedUnderItsUtcDate_IsNotProvenAlfreds()
+    {
+        var other = SchoolProfile.YearGroup(PlanningDate()) + 1;
+        SetUpSchoolEvents(new Event
+        {
+            Id = "timed",
+            Summary = $"Year {other} Concert",
+            Start = new EventDateTime { DateTimeDateTimeOffset = new DateTimeOffset(2100, 5, 11, 23, 30, 0, TimeSpan.Zero) }
+        });
+        // Alfred keys mappings on the Malta date (12 May); a mapping under the UTC date isn't this event's
+        MapAsAlfreds("timed", $"Year {other} Concert", new DateTime(2100, 5, 11));
+
+        await RunAsync(MessageUpdate(PersonalChatId, UserId, "/school-rescan confirm"));
+
+        await _calendar.DidNotReceiveWithAnyArgs().DeleteSchoolEventAsync(default!);
+    }
+
+    [Theory]
+    [InlineData("/school_rescan confirm")]
+    [InlineData("/school-rescan CONFIRM")]
+    [InlineData("/school-rescan@AlfredBot confirm")]
+    public async Task SchoolRescanConfirm_StartsAFreshSweepFromTheStartOfTheSchoolYear(string command)
+    {
+        SetUpSchoolEvents();
+        SchoolRescanStateEntity? saved = null;
+        _state.When(s => s.SaveSchoolRescanStateAsync(Arg.Any<SchoolRescanStateEntity>()))
+            .Do(ci => saved = ci.Arg<SchoolRescanStateEntity>());
+
+        await RunAsync(MessageUpdate(PersonalChatId, UserId, command));
+
+        Assert.NotNull(saved);
+        var schoolYearStart = SchoolProfile.SchoolYearStart(TodayMalta());
+        Assert.Equal(9, schoolYearStart.Month);
+        Assert.Equal(1, schoolYearStart.Day);
+        Assert.Equal(new DateTimeOffset(schoolYearStart, MaltaTz.GetUtcOffset(schoolYearStart)), saved.WindowStart);
+        Assert.Null(saved.LastMessageId);  // from the beginning, even if a sweep was already part-way through
+        Assert.Equal(0, saved.ProcessedCount);
+        Assert.Null(saved.AddedEvents);
+        Assert.True(Math.Abs((saved.RequestedAt - DateTimeOffset.UtcNow).TotalMinutes) < 5);
+    }
+
+    [Fact]
+    public async Task SchoolRescanConfirm_WithNothingToClear_SaysSoAndStillStartsTheSweep()
+    {
+        SetUpSchoolEvents(AllDaySchoolEvent("whole-school", "Field Day"));
+
+        await RunAsync(MessageUpdate(PersonalChatId, UserId, "/school-rescan confirm"));
+
+        await _calendar.DidNotReceiveWithAnyArgs().DeleteSchoolEventAsync(default!);
+        await _state.ReceivedWithAnyArgs(1).SaveSchoolRescanStateAsync(default!);
+        var schoolYearStart = SchoolProfile.SchoolYearStart(TodayMalta());
+        await _notifications.Received(1).SendMessageAsync(PersonalChatId, Arg.Is<string>(m =>
+            m.StartsWith($"Nothing to clear for {SchoolProfile.YearAndClass(PlanningDate())}")
+            && m.Contains($"since {schoolYearStart:d MMM yyyy}")));
+    }
+
+    [Fact]
+    public async Task SchoolRescanConfirm_ReportsEventsItCouldNotDeleteAndKeepsTheirMappings()
+    {
+        var other = SchoolProfile.YearGroup(PlanningDate()) + 1;
+        SetUpSchoolEvents(
+            AllDaySchoolEvent("ok", $"Year {other} Outing", "2100-05-10"),
+            AllDaySchoolEvent("stuck", $"Year {other} Concert", "2100-06-01"));
+        MapAsAlfreds("ok", $"Year {other} Outing", new DateTime(2100, 5, 10));
+        MapAsAlfreds("stuck", $"Year {other} Concert", new DateTime(2100, 6, 1));
+        _calendar.DeleteSchoolEventAsync("stuck").ThrowsAsync(new InvalidOperationException("403"));
+        CaptureReply();
+
+        await RunAsync(MessageUpdate(PersonalChatId, UserId, "/school-rescan confirm"));
+
+        var reply = _lastRescanReply;
+        Assert.NotNull(reply);
+        Assert.Contains("Removed 1 upcoming school event(s)", reply);
+        Assert.Contains($"Couldn't remove 1:\n• {new DateTime(2100, 6, 1):ddd d MMM}: Year {other} Concert", reply);
+        await _state.Received(1).DeleteCalendarEventMappingAsync(HashFor($"Year {other} Outing", new DateTime(2100, 5, 10)));
+        // The event is still on the calendar, so its mapping must stay
+        await _state.DidNotReceive().DeleteCalendarEventMappingAsync(HashFor($"Year {other} Concert", new DateTime(2100, 6, 1)));
+        // A partial clean-up still starts the re-read
+        await _state.ReceivedWithAnyArgs(1).SaveSchoolRescanStateAsync(default!);
+    }
+
+    [Fact]
+    public async Task SchoolRescanConfirm_CalendarListingFailure_DoesNotStartTheSweep()
+    {
+        _calendar.GetSchoolEventsAsync(Arg.Any<DateTimeOffset>(), Arg.Any<DateTimeOffset>())
+            .ThrowsAsync(new HttpRequestException("calendar 500"));
+
+        await RunAsync(MessageUpdate(PersonalChatId, UserId, "/school-rescan confirm"));
+
+        await _state.DidNotReceiveWithAnyArgs().SaveSchoolRescanStateAsync(default!);
+        await _calendar.DidNotReceiveWithAnyArgs().DeleteSchoolEventAsync(default!);
+    }
+
+    [Fact]
+    public async Task SchoolRescanFromTheSchoolChat_IsTreatedAsAnOrdinaryQuestion()
+    {
+        await RunAsync(MessageUpdate(SchoolChatId, UserId, "/school-rescan"));
+
+        await _calendar.DidNotReceiveWithAnyArgs().GetSchoolEventsAsync(default, default);
+        await _state.DidNotReceiveWithAnyArgs().SaveSchoolRescanStateAsync(default!);
+        await _summarizer.Received(1).AnswerQuestionAsync(
+            "/school-rescan", Arg.Any<List<ProcessedEmailEntity>>(), Arg.Any<List<Event>>(), Arg.Any<List<ChatTurnEntity>>());
+    }
+
+    [Fact]
+    public async Task SchoolRescanLookalikeCommand_IsNotTheRescan()
+    {
+        await RunAsync(MessageUpdate(PersonalChatId, UserId, "/school-rescanner"));
+
+        await _calendar.DidNotReceiveWithAnyArgs().GetSchoolEventsAsync(default, default);
+        await _state.DidNotReceiveWithAnyArgs().SaveSchoolRescanStateAsync(default!);
+        await _state.DidNotReceive().ClearSchoolRescanStateAsync();
+    }
+
     // ---- /news command ----
 
     private AiNewsDigest SetUpNewsResult(string message = "🗞 One story tonight.")

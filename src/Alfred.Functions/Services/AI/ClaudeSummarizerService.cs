@@ -1032,7 +1032,7 @@ public class ClaudeSummarizerService : ISummarizerService
             Wednesday=22 April, Thursday=23 April, Friday=24 April. Always verify day-date alignment before outputting.
 
             IMPORTANT CONTEXT:
-            - Valentina is in Year {SchoolProfile.YearGroup()}. Only include information relevant to Year {SchoolProfile.YearGroup()} (or whole-school events). Ignore other year groups' content unless it will apply when she moves up.
+            - Valentina is in {SchoolProfile.YearAndClass()}. Only include information relevant to Year {SchoolProfile.YearGroup()} (or whole-school events). Ignore other year groups' content unless it will apply when she moves up, and ignore content addressed only to a different class in her year.
             - Do NOT create calendar events for optional programmes that require signing up first (e.g. summer programmes, extracurricular clubs). Mention them in the summary but not in calendarEvents.
             - Do NOT create calendar events for events that require registration/RSVP before attending. Instead, create a deadline reminder for the registration/RSVP date if applicable.
             - Do NOT create calendar events for homework. List homework details in the Telegram message only.

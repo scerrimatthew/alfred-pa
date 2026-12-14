@@ -178,6 +178,74 @@ public partial class GmailReaderService : IGmailReaderService
         return batch;
     }
 
+    // One batch of a school-year rescan: the school emails received since windowStart,
+    // oldest first, starting after the one with id afterMessageId (null = from the start).
+    // Every email in the window was processed already, so "unprocessed" can't be the
+    // cursor — the last handled message id is. If that id has vanished from the window
+    // (deleted email) the batch is empty, which ends the sweep rather than restarting it.
+    public async Task<SchoolRescanBatch> GetSchoolRescanBatchAsync(DateTimeOffset windowStart, string? afterMessageId, int batchSize)
+    {
+        const int maxRefsToScan = 2000;
+
+        var gmailService = CreateGmailService();
+        var query = $"from:{_alfredOptions.SchoolEmailSender} after:{windowStart.ToUnixTimeSeconds()}";
+
+        _logger.LogInformation("School rescan query: {Query} (after {After}, batch {Batch})", query, afterMessageId, batchSize);
+
+        var messageRefs = new List<Message>();
+        string? pageToken = null;
+        do
+        {
+            var request = gmailService.Users.Messages.List("me");
+            request.Q = query;
+            request.MaxResults = 100;
+            request.PageToken = pageToken;
+
+            var response = await request.ExecuteAsync();
+            if (response.Messages is not null)
+                messageRefs.AddRange(response.Messages);
+
+            pageToken = response.NextPageToken;
+        } while (pageToken is not null && messageRefs.Count < maxRefsToScan);
+
+        // Gmail lists newest first — reverse so the sweep runs oldest-first
+        messageRefs.Reverse();
+
+        var start = 0;
+        if (afterMessageId is not null)
+        {
+            var index = messageRefs.FindIndex(m => m.Id == afterMessageId);
+            if (index < 0)
+            {
+                _logger.LogWarning("School rescan cursor {MessageId} no longer in the window; ending the sweep", afterMessageId);
+                return new SchoolRescanBatch([], afterMessageId, HasMore: false);
+            }
+            start = index + 1;
+        }
+
+        var slice = messageRefs.Skip(start).Take(batchSize).ToList();
+        var batch = new List<SchoolEmail>();
+        foreach (var messageRef in slice)
+        {
+            // Mail the normal path hasn't handled yet (just arrived, or failed earlier) is
+            // left to it — a rescan never alerts, so it must not swallow a fresh email
+            if (!await _stateService.IsEmailProcessedAsync(messageRef.Id))
+                continue;
+
+            var fullMessage = await gmailService.Users.Messages.Get("me", messageRef.Id).ExecuteAsync();
+            var email = await ParseMessageAsync(gmailService, fullMessage, downloadLinkedDocuments: true);
+            if (email is not null)
+                batch.Add(email);
+        }
+
+        _logger.LogInformation("School rescan batch: {Count} emails (window holds {Refs})", batch.Count, messageRefs.Count);
+        // The cursor advances past unparseable messages too, so one can't stall the sweep
+        return new SchoolRescanBatch(
+            batch,
+            slice.Count > 0 ? slice[^1].Id : afterMessageId,
+            HasMore: start + slice.Count < messageRefs.Count);
+    }
+
     // Applies the category label without touching the read flag — backfilled mail
     // keeps whatever read state Matthew left it in
     public async Task LabelWithoutMarkingReadAsync(string messageId, string labelPath)

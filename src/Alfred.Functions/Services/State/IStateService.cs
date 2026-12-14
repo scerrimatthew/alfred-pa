@@ -5,12 +5,15 @@ namespace Alfred.Functions.Services.State;
 public interface IStateService
 {
     Task<bool> IsEmailProcessedAsync(string messageId);
-    Task MarkEmailProcessedAsync(string messageId, string subject, string senderName, string summary, string? homework = null, string? category = null, string? threadId = null);
+    Task MarkEmailProcessedAsync(string messageId, string subject, string senderName, string summary, string? homework = null, string? category = null, string? threadId = null, DateTimeOffset? processedAt = null);
     Task<bool> IsPersonalEmailProcessedAsync(string messageId);
     Task MarkPersonalEmailProcessedAsync(string messageId, string subject, string senderName, string summary, string? category = null, bool suppressed = false, string? threadId = null, string? senderEmail = null, bool needsReply = false, DateTimeOffset? processedAt = null);
     Task<BackfillStateEntity?> GetBackfillStateAsync();
     Task SaveBackfillStateAsync(BackfillStateEntity entity);
     Task ClearBackfillStateAsync();
+    Task<SchoolRescanStateEntity?> GetSchoolRescanStateAsync();
+    Task SaveSchoolRescanStateAsync(SchoolRescanStateEntity entity);
+    Task ClearSchoolRescanStateAsync();
     Task<List<ProcessedEmailEntity>> GetPersonalEmailsNeedingReplyAsync(DateTimeOffset since);
     Task ClearNeedsReplyAsync(string messageId);
     Task<ProcessedEmailEntity?> GetPersonalEmailAsync(string messageId);
