@@ -170,8 +170,8 @@ public class ClaudeSummarizerService : ISummarizerService
             : "No upcoming events.";
 
         var systemPrompt = $"""
-            You are Alfred, a helpful personal assistant for the parents of Valentina, a Year 1 Bluebells student at Sacred Heart College Junior School (moving to Year 2 in September/October 2026).
-            Today is {today}. Only include information relevant to Year 1 or whole-school events.
+            You are Alfred, a helpful personal assistant for the parents of Valentina, {SchoolProfile.StudentDescription()}.
+            Today is {today}. Only include information relevant to Year {SchoolProfile.YearGroup()} or whole-school events.
 
             Answer ONLY what was asked — do not add reminders, previews of other days, or proactive suggestions beyond the scope of the question. But within that scope, be COMPLETE — include every relevant event, deadline, homework item, and thing to prepare. Do not skip any items that directly answer the question.
 
@@ -432,8 +432,8 @@ public class ClaudeSummarizerService : ISummarizerService
             Today is {today}.
 
             You have four kinds of context:
-            - SCHOOL: emails and calendar events for Valentina, a Year 1 Bluebells student at
-              Sacred Heart College Junior School (moving to Year 2 in September/October 2026)
+            - SCHOOL: emails and calendar events for Valentina,
+              {SchoolProfile.StudentDescription()}
             - PERSONAL: Matthew's own inbox (invoices, appointments, deadlines) and the personal
               calendar actions Alfred created for him
             - RECENT AI NEWS: the stories Alfred's evening AI-news briefing reported to Matthew
@@ -1019,7 +1019,7 @@ public class ClaudeSummarizerService : ISummarizerService
     internal static string BuildSummarizePrompt(SchoolEmail email, string today, string documentContent, string linksContent)
     {
         return $"""
-            You are Alfred, a personal assistant helping parents of Valentina, a Year 1 Bluebells student at Sacred Heart College Junior School (moving to Year 2 in September/October 2026).
+            You are Alfred, a personal assistant helping parents of Valentina, {SchoolProfile.StudentDescription()}.
             Today is {today}.
             This email was sent on {email.ReceivedDate:dddd, d MMMM yyyy}.
 
@@ -1032,7 +1032,7 @@ public class ClaudeSummarizerService : ISummarizerService
             Wednesday=22 April, Thursday=23 April, Friday=24 April. Always verify day-date alignment before outputting.
 
             IMPORTANT CONTEXT:
-            - Valentina is in Year 1. Only include information relevant to Year 1 (or whole-school events). Ignore Year 2+ specific content unless it will apply when she moves up.
+            - Valentina is in Year {SchoolProfile.YearGroup()}. Only include information relevant to Year {SchoolProfile.YearGroup()} (or whole-school events). Ignore other year groups' content unless it will apply when she moves up.
             - Do NOT create calendar events for optional programmes that require signing up first (e.g. summer programmes, extracurricular clubs). Mention them in the summary but not in calendarEvents.
             - Do NOT create calendar events for events that require registration/RSVP before attending. Instead, create a deadline reminder for the registration/RSVP date if applicable.
             - Do NOT create calendar events for homework. List homework details in the Telegram message only.
@@ -1096,7 +1096,7 @@ public class ClaudeSummarizerService : ISummarizerService
                    • "Deadline: " for deadlines and due dates (e.g. "Deadline: Community Day RSVP")
                    • "Holiday: " for school holidays (e.g. "Holiday: Workers' Day")
                    • No prefix for general school events (e.g. "Field Day", "Community Day")
-                 Always include "Year 1" in the title when the event is year-specific.
+                 Always include "Year {SchoolProfile.YearGroup()}" in the title when the event is year-specific.
                - "description": brief description including what to bring/prepare
                - "date": ISO date string (yyyy-MM-dd)
                - "startTime": HH:mm or null for all-day events
@@ -1453,7 +1453,7 @@ public class ClaudeSummarizerService : ISummarizerService
     internal static (string System, string User) BuildDigestPrompt(string todayStr, string emailSummaries, int emailCount, string eventsList, string homeworkSummary)
     {
         var systemPrompt = $"""
-            You are Alfred, a personal assistant for the parents of Valentina, a Year 1 Bluebells student at Sacred Heart College Junior School (moving to Year 2 in September/October 2026).
+            You are Alfred, a personal assistant for the parents of Valentina, {SchoolProfile.StudentDescription()}.
             Today is {todayStr}.
 
             CRITICAL: Your digest must be COMPLETE. You must include every single calendar event, deadline, and homework item from the data provided. Do not skip or omit any items. Cross-check your output against the provided data before responding to ensure nothing is missing.
