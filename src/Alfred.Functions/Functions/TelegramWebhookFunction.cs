@@ -579,14 +579,16 @@ public class TelegramWebhookFunction
             + "Anything already processed is skipped automatically.");
     }
 
-    // "/school-rescan" is for after Valentina moves up a year. Bare, it previews the
-    // upcoming school-calendar events Alfred created whose titles name only other year
-    // groups (e.g. "Outing: Zoo Year 1" once she's in Year 2 — whole-school, joint
-    // "Years 1 & 2" and open-ended "Year 1 onwards" events stay). "/school-rescan confirm"
-    // deletes those, then starts a quiet sweep that re-reads this school year's school
-    // emails under the current year-group prompt, in batches on each EmailMonitor run.
-    // Only events provably created by Alfred (CalendarEvents mapping for that exact
-    // title/date pointing at that event id) are ever deleted — never hand-added ones.
+    // How far back the reset looks for Alfred's school events — well before Alfred existed
+    internal static readonly TimeSpan SchoolResetLookback = TimeSpan.FromDays(3 * 365);
+
+    // "/school-rescan" resets the school calendar after Valentina moves up a year. Bare, it
+    // previews; "/school-rescan confirm" deletes EVERY event Alfred created on the shared
+    // school calendar (past and upcoming — identified by the event ids in the
+    // CalendarEvents mapping table, so hand-added events are never touched), removes
+    // their mappings so they can be recreated, then starts a quiet sweep that re-reads this
+    // school year's school emails under the current year-group prompt and rebuilds the
+    // upcoming events, in batches on each EmailMonitor run.
     private async Task HandleSchoolRescanCommandAsync(long chatId, string argument)
     {
         var maltaTz = TimeZoneInfo.FindSystemTimeZoneById("Europe/Malta");
@@ -595,7 +597,9 @@ public class TelegramWebhookFunction
             || argument.Equals("stop", StringComparison.OrdinalIgnoreCase))
         {
             await _stateService.ClearSchoolRescanStateAsync();
-            await _notificationService.SendMessageAsync(chatId, "School rescan cancelled — anything already added stays.");
+            await _notificationService.SendMessageAsync(chatId,
+                "School rescan cancelled — events already rebuilt stay; the rest won't be recreated. "
+                + "Send /school-rescan confirm to start the reset again.");
             return;
         }
 
@@ -604,8 +608,10 @@ public class TelegramWebhookFunction
             var current = await _stateService.GetSchoolRescanStateAsync();
             await _notificationService.SendMessageAsync(chatId, current is null
                 ? "No school rescan is running."
-                : $"School rescan running — {current.ProcessedCount} school emails re-read so far, since "
-                    + $"{TimeZoneInfo.ConvertTime(current.WindowStart, maltaTz):d MMM yyyy}.");
+                : current.DeletionPending
+                    ? "The school calendar wipe didn't finish — send /school-rescan confirm to resume it."
+                    : $"School rescan running — {current.ProcessedCount} school emails re-read so far, since "
+                        + $"{TimeZoneInfo.ConvertTime(current.WindowStart, maltaTz):d MMM yyyy}.");
             return;
         }
 
@@ -617,87 +623,150 @@ public class TelegramWebhookFunction
             return;
         }
 
-        var todayMalta = TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow, maltaTz).Date;
+        var nowUtc = DateTimeOffset.UtcNow;
+        var todayMalta = TimeZoneInfo.ConvertTime(nowUtc, maltaTz).Date;
         var startOfToday = new DateTimeOffset(todayMalta, maltaTz.GetUtcOffset(todayMalta));
-        // Over the summer break she's about to move up: next year's events (which the
-        // summarizer keeps during July/August) are hers, the finished year's are not
-        var planningDate = SchoolProfile.PlanningDate(todayMalta);
-        var yearGroup = SchoolProfile.YearGroup(planningDate);
-        var yearLabel = SchoolProfile.YearAndClass(planningDate);
+        var yearLabel = SchoolProfile.YearAndClass(SchoolProfile.PlanningDate(todayMalta));
+        var schoolYearStart = SchoolProfile.SchoolYearStart(todayMalta);
 
-        var upcoming = await _calendarService.GetSchoolEventsAsync(startOfToday, startOfToday.AddMonths(13));
-        var stale = new List<(Google.Apis.Calendar.v3.Data.Event Event, string Hash, string Label)>();
-        foreach (var ev in upcoming)
-        {
-            var title = ev.Summary ?? "";
-            if (!SchoolProfile.IsForOtherYearGroupsOnly(title, yearGroup)) continue;
+        // Alfred's events are exactly the ones its mapping table points at
+        var mappings = await _stateService.GetAllCalendarEventMappingsAsync();
+        var mappingsById = mappings.GroupBy(m => m.GoogleEventId).ToDictionary(g => g.Key, g => g.ToList());
+        var alfredEvents = (await _calendarService.GetSchoolEventsAsync(nowUtc - SchoolResetLookback, startOfToday.AddMonths(13)))
+            .Where(e => e.Id is not null && mappingsById.ContainsKey(e.Id))
+            .ToList();
+        bool IsUpcoming(Google.Apis.Calendar.v3.Data.Event e) =>
+            e.Start?.DateTimeDateTimeOffset is { } dt
+                ? dt >= startOfToday
+                : DateTime.TryParse(e.Start?.Date, System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.None, out var d) && d >= todayMalta;
+        var upcoming = alfredEvents.Where(IsUpcoming).ToList();
+        var pastCount = alfredEvents.Count - upcoming.Count;
 
-            DateTime? date = ev.Start?.DateTimeDateTimeOffset is { } dt
-                ? TimeZoneInfo.ConvertTime(dt, maltaTz).Date
-                : DateTime.TryParse(ev.Start?.Date, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out var d) ? d : null;
-            if (date is null) continue;
-
-            // Alfred's own events only: the mapping for this exact title/date must point at this event
-            var hash = GoogleCalendarService.ComputeHash($"{title}_{date.Value:yyyy-MM-dd}");
-            var mapping = await _stateService.GetCalendarEventMappingAsync(hash);
-            if (mapping is null || mapping.GoogleEventId != ev.Id) continue;
-
-            stale.Add((ev, hash, $"{date.Value:ddd d MMM}: {System.Net.WebUtility.HtmlEncode(title)}"));
-        }
-
-        var windowStartDate = SchoolProfile.SchoolYearStart(todayMalta);
+        // The rebuild re-reads from 1 September — or earlier, far enough back to cover the
+        // emails behind every upcoming event being deleted (e.g. holiday dates announced
+        // over the summer), so each one comes back. A resumed wipe keeps the earlier start.
+        var sourceEmailIds = upcoming.SelectMany(e => mappingsById[e.Id]).Select(m => m.OriginalEmailId).ToHashSet();
+        var sourceDates = (await _stateService.GetEmailsSinceAsync(nowUtc - SchoolResetLookback))
+            .Where(e => sourceEmailIds.Contains(e.RowKey))
+            .Select(e => e.ProcessedAt)
+            .ToList();
+        var windowStart = new DateTimeOffset(schoolYearStart, maltaTz.GetUtcOffset(schoolYearStart));
+        // ProcessedAt trails the receive date by up to the 25h lookback — the margin covers it
+        if (sourceDates.Count > 0 && sourceDates.Min() - SchoolResetWindowMargin < windowStart)
+            windowStart = sourceDates.Min() - SchoolResetWindowMargin;
+        var existing = await _stateService.GetSchoolRescanStateAsync();
+        if (existing is { DeletionPending: true } && existing.WindowStart < windowStart)
+            windowStart = existing.WindowStart;
+        var windowLabel = TimeZoneInfo.ConvertTime(windowStart, maltaTz).ToString("d MMM yyyy");
 
         if (!confirm)
         {
-            var preview = new System.Text.StringBuilder();
-            preview.Append(stale.Count == 0
-                ? $"No upcoming school events from Alfred are specific to other year groups — nothing to clear for {yearLabel}.\n"
-                : $"These {stale.Count} upcoming school event(s) Alfred added aren't for {yearLabel} and would be removed:\n"
-                    + string.Join("\n", stale.Select(x => $"• {x.Label}")) + "\n");
-            preview.Append($"\nI'd then quietly re-read this school year's school emails (since {windowStartDate:d MMM yyyy}) "
-                + "to add any missing upcoming events. Events you added by hand are never touched.\n\n"
-                + "Send <b>/school-rescan confirm</b> to go ahead.");
+            var preview = new System.Text.StringBuilder(
+                $"This resets the school calendar for {yearLabel}: it deletes all <b>{alfredEvents.Count}</b> events "
+                + $"Alfred added ({pastCount} past, {upcoming.Count} upcoming) — including any someone edited by hand "
+                + "afterwards, which come back as the emails describe them. Events added by hand stay.\n");
+            if (upcoming.Count > 0)
+            {
+                preview.Append("\nUpcoming ones that go (they'll be recreated):\n");
+                preview.Append(string.Join("\n", upcoming.Take(EmailMonitorFunction.MaxListedRescanEvents)
+                    .Select(e => $"• {System.Net.WebUtility.HtmlEncode(EmailMonitorFunction.DescribeEvent(e, maltaTz))}")));
+                if (upcoming.Count > EmailMonitorFunction.MaxListedRescanEvents)
+                    preview.Append($"\n…and {upcoming.Count - EmailMonitorFunction.MaxListedRescanEvents} more.");
+                preview.Append('\n');
+            }
+            preview.Append($"\nThen I quietly re-read the school emails since {windowLabel} "
+                + "and recreate only the events that haven't happened yet. Until that finishes (a few hours), "
+                + "the school calendar will be incomplete.\n\nSend <b>/school-rescan confirm</b> to go ahead.");
             await _notificationService.SendMessageAsync(chatId, preview.ToString());
             return;
         }
 
-        var deleted = new List<string>();
-        var failed = new List<string>();
-        foreach (var (ev, hash, label) in stale)
+        // Marker first, flagged pending: the sweep waits for the wipe, and if this run dies
+        // part-way a re-sent confirm resumes with the same (or earlier) window
+        var marker = new Models.SchoolRescanStateEntity
         {
+            WindowStart = windowStart,
+            RequestedAt = DateTimeOffset.UtcNow,
+            DeletionPending = true,
+        };
+        await _stateService.SaveSchoolRescanStateAsync(marker);
+
+        if (alfredEvents.Count > 0)
+            await _notificationService.SendMessageAsync(chatId, $"On it — deleting {alfredEvents.Count} event(s)…");
+
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var deleted = 0;
+        var remaining = 0;
+        var failed = new List<string>();
+        var stuckMappings = new List<string>();
+        foreach (var ev in alfredEvents)
+        {
+            if (clock.Elapsed >= SchoolResetDeleteBudget)
+            {
+                remaining = alfredEvents.Count - deleted - failed.Count;
+                break;
+            }
+
             try
             {
                 await _calendarService.DeleteSchoolEventAsync(ev.Id);
-                await _stateService.DeleteCalendarEventMappingAsync(hash);
-                deleted.Add(label);
+                deleted++;
             }
             catch (Exception ex)
             {
                 _logger.LogWarning(ex, "Failed to delete school event {EventId} ({Title})", ev.Id, ev.Summary);
-                failed.Add(label);
+                failed.Add(EmailMonitorFunction.DescribeEvent(ev, maltaTz));
+                continue;
+            }
+
+            // Its mappings must go too, or the rebuild's dedup would skip recreating it.
+            // The event itself is already gone, so a failure here is reported separately
+            try
+            {
+                foreach (var mapping in mappingsById[ev.Id])
+                    await _stateService.DeleteCalendarEventMappingAsync(mapping.RowKey);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Deleted school event {EventId} but couldn't clear its mapping", ev.Id);
+                stuckMappings.Add(EmailMonitorFunction.DescribeEvent(ev, maltaTz));
             }
         }
 
-        // Start (or restart from the beginning) the quiet re-read of this school year
-        await _stateService.SaveSchoolRescanStateAsync(new Models.SchoolRescanStateEntity
-        {
-            WindowStart = new DateTimeOffset(windowStartDate, maltaTz.GetUtcOffset(windowStartDate)),
-            RequestedAt = DateTimeOffset.UtcNow,
-        });
-
-        var reply = new System.Text.StringBuilder();
-        reply.Append(deleted.Count == 0
-            ? $"Nothing to clear for {yearLabel}.\n"
-            : $"🧹 Removed {deleted.Count} upcoming school event(s) not for {yearLabel} (they're in Google Calendar's bin for 30 days):\n"
-                + string.Join("\n", deleted.Select(l => $"• {l}")) + "\n");
+        var reply = new System.Text.StringBuilder(
+            $"🧹 Deleted {deleted} event(s) Alfred had added to the school calendar (they're in Google Calendar's bin for 30 days).\n");
         if (failed.Count > 0)
-            reply.Append($"⚠️ Couldn't remove {failed.Count}:\n" + string.Join("\n", failed.Select(l => $"• {l}")) + "\n");
-        reply.Append($"\nNow re-reading this school year's school emails (since {windowStartDate:d MMM yyyy}) a few at a time, "
-            + "roughly every 30 minutes, to add any missing upcoming events. No alerts along the way — I'll message you when it's done, "
-            + "listing anything I added.");
+            reply.Append($"⚠️ Couldn't delete {failed.Count}:\n"
+                + string.Join("\n", failed.Select(l => $"• {System.Net.WebUtility.HtmlEncode(l)}")) + "\n");
+        if (stuckMappings.Count > 0)
+            reply.Append($"⚠️ Deleted, but I couldn't clear my record of {stuckMappings.Count}, so the rebuild may skip "
+                + "recreating them — add them back by hand if they're still on:\n"
+                + string.Join("\n", stuckMappings.Select(l => $"• {System.Net.WebUtility.HtmlEncode(l)}")) + "\n");
+
+        if (remaining > 0)
+        {
+            // Leave the marker pending — the rebuild must not start on a half-wiped calendar
+            reply.Append($"\n⏳ {remaining} event(s) still to delete — that took a while, so I stopped here. "
+                + "Send <b>/school-rescan confirm</b> again to finish; the rebuild starts once the wipe is complete.");
+            await _notificationService.SendMessageAsync(chatId, reply.ToString());
+            return;
+        }
+
+        marker.DeletionPending = false;
+        await _stateService.SaveSchoolRescanStateAsync(marker);
+
+        reply.Append($"\nNow re-reading the school emails since {windowLabel} as {yearLabel}, "
+            + "a few at a time, roughly every 30 minutes, recreating upcoming events. No alerts along the way — "
+            + "I'll message you the rebuilt list when it's done.");
 
         await _notificationService.SendMessageAsync(chatId, reply.ToString());
     }
+
+    // The wipe runs inside the webhook call; stop well short of the 10-minute functionTimeout
+    internal static readonly TimeSpan SchoolResetDeleteBudget = TimeSpan.FromMinutes(6);
+
+    internal static readonly TimeSpan SchoolResetWindowMargin = TimeSpan.FromDays(2);
 
     // "/news" runs the AI-news research on demand; "/news <topic>" makes it a targeted
     // sweep. Research takes minutes, and Telegram re-delivers updates it thinks failed, so

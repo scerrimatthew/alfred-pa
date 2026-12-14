@@ -357,66 +357,6 @@ public class GoogleCalendarServiceApiTests
         Assert.Contains(_http.Requests, r => r.Method == HttpMethod.Delete && r.Path.EndsWith("/events/ev1", StringComparison.Ordinal));
     }
 
-    // ---- Create-only school mode (used by the /school-rescan sweep) ----
-
-    [Fact]
-    public async Task CreateSchoolEvents_AppliesOnlyCreateActionsAndReturnsWhatWasInserted()
-    {
-        _http.Route("POST /calendars/", """{"id":"gev1"}""");
-        _http.Route("GET /calendars/", EventsListJson());
-        // Mappings exist for the update/delete targets, so ProcessEventsAsync would act on them
-        _state.GetCalendarEventMappingAsync(GoogleCalendarService.ComputeHash("Concert Year 2_2100-06-01"))
-            .Returns(new CalendarEventEntity { GoogleEventId = "gev-upd" });
-        _state.GetCalendarEventMappingAsync(GoogleCalendarService.ComputeHash("Mufti Day_2100-06-02"))
-            .Returns(new CalendarEventEntity { GoogleEventId = "gev-del" });
-        var create = EventInfo(title: "Outing: Zoo Year 2");
-        var update = EventInfo(title: "Concert Year 2", date: "2100-06-01", action: CalendarEventAction.Update);
-        var delete = EventInfo(title: "Mufti Day", date: "2100-06-02", action: CalendarEventAction.Delete);
-
-        var added = await _service.CreateSchoolEventsAsync([create, update, delete], "email-1");
-
-        Assert.Same(create, Assert.Single(added));
-        Assert.Equal(GoogleCalendarService.ComputeHash("Outing: Zoo Year 2_2100-05-10"), create.SubjectHash);
-        // An old email's updates/deletions are never replayed
-        Assert.DoesNotContain(_http.Requests, r => r.Method == HttpMethod.Put || r.Method == HttpMethod.Delete);
-        var inserted = JsonDocument.Parse(InsertRequest().Body!).RootElement;
-        Assert.Equal("Outing: Zoo Year 2", inserted.GetProperty("summary").GetString());
-        Assert.Contains(Uri.EscapeDataString(SchoolCalendarId), InsertRequest().Path);
-        await _state.Received(1).SaveCalendarEventMappingAsync(
-            GoogleCalendarService.ComputeHash("Outing: Zoo Year 2_2100-05-10"), "gev1", "email-1", "Outing: Zoo Year 2",
-            new DateTimeOffset(new DateTime(2100, 5, 10)));
-        await _state.DidNotReceiveWithAnyArgs().DeleteCalendarEventMappingAsync(default!);
-    }
-
-    [Fact]
-    public async Task CreateSchoolEvents_DuplicatesAreSkippedAndNotReportedAsAdded()
-    {
-        _http.Route("POST /calendars/", """{"id":"gev1"}""");
-        _http.Route("GET /calendars/", EventsListJson("Sports Day"));
-        _state.GetCalendarEventMappingAsync(GoogleCalendarService.ComputeHash("Year 2 Mass_2100-05-10"))
-            .Returns(new CalendarEventEntity { GoogleEventId = "existing" });
-        var inState = EventInfo(title: "Year 2 Mass");
-        var onCalendar = EventInfo(title: "Deadline: Sports Day"); // similar title already in the scan window
-        var fresh = EventInfo(title: "Outing: Zoo Year 2");
-
-        var added = await _service.CreateSchoolEventsAsync([inState, onCalendar, fresh], "email-1");
-
-        Assert.Same(fresh, Assert.Single(added));
-        Assert.Single(_http.Requests, r => r.Method == HttpMethod.Post);
-        await _state.ReceivedWithAnyArgs(1).SaveCalendarEventMappingAsync(default!, default!, default!, default!, default);
-    }
-
-    [Fact]
-    public async Task CreateSchoolEvents_WithNothingToCreate_TouchesNothing()
-    {
-        var added = await _service.CreateSchoolEventsAsync(
-            [EventInfo(action: CalendarEventAction.Update), EventInfo(action: CalendarEventAction.Delete)], "email-1");
-
-        Assert.Empty(added);
-        Assert.Empty(_http.Requests);
-        await _state.DidNotReceiveWithAnyArgs().GetCalendarEventMappingAsync(default!);
-    }
-
     // ---- School calendar listing / deletion (used by /school-rescan) ----
 
     [Fact]

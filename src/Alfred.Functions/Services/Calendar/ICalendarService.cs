@@ -13,5 +13,4 @@ public interface ICalendarService
     Task<string> DeletePersonalEventAsync(string eventId);
     Task<List<Google.Apis.Calendar.v3.Data.Event>> GetSchoolEventsAsync(DateTimeOffset from, DateTimeOffset to);
     Task DeleteSchoolEventAsync(string eventId);
-    Task<List<Models.CalendarEventInfo>> CreateSchoolEventsAsync(List<Models.CalendarEventInfo> events, string emailId);
 }

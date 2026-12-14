@@ -65,4 +65,5 @@ public interface IStateService
     Task<CalendarEventEntity?> GetCalendarEventMappingAsync(string subjectHash);
     Task SaveCalendarEventMappingAsync(string subjectHash, string googleEventId, string emailId, string title, DateTimeOffset eventDate);
     Task DeleteCalendarEventMappingAsync(string subjectHash);
+    Task<List<CalendarEventEntity>> GetAllCalendarEventMappingsAsync();
 }

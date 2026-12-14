@@ -4,9 +4,9 @@ using Azure.Data.Tables;
 namespace Alfred.Functions.Models;
 
 // Single-row marker for an in-progress re-summarization of the current school year's
-// school emails (after Valentina moves up a year, so events the old year-group prompt
-// filtered out get picked up). While present, each EmailMonitor run works through one
-// batch, oldest first; the row is deleted when the sweep completes.
+// school emails after the school calendar was reset (Valentina moved up a year), so the
+// calendar is rebuilt from the emails under the current year-group prompt. While
+// present, each EmailMonitor run works through one batch, oldest first; the row is deleted when the sweep completes.
 public class SchoolRescanStateEntity : ITableEntity
 {
     public string PartitionKey { get; set; } = "school";
@@ -19,6 +19,10 @@ public class SchoolRescanStateEntity : ITableEntity
     // Gmail id of the last email re-summarized; the next batch starts after it
     public string? LastMessageId { get; set; }
     public int ProcessedCount { get; set; }
-    // "ddd d MMM: title" lines for events the sweep added, newline-separated, for the completion message
-    public string? AddedEvents { get; set; }
+    // True while "/school-rescan confirm" is still deleting Alfred's events — the sweep
+    // waits, and a re-sent confirm resumes the wipe with this WindowStart (or earlier)
+    public bool DeletionPending { get; set; }
+    // "Subject (d MMM)" lines for emails the sweep couldn't re-read, newline-separated —
+    // their events may be missing, so the completion message names them
+    public string? FailedEmails { get; set; }
 }

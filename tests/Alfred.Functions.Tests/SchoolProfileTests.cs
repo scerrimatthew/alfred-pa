@@ -113,119 +113,6 @@ public class SchoolProfileTests
         Assert.Equal(DateTime.Parse(expected), SchoolProfile.SchoolYearStart(DateTime.Parse(date)));
     }
 
-    // ---- Year groups named in a calendar title ----
-
-    [Theory]
-    [InlineData("Outing: Zoo Year 1", new[] { 1 })]
-    [InlineData("Years 1 & 2 Sports Day", new[] { 1, 2 })]
-    [InlineData("Years 1-3 Concert", new[] { 1, 2, 3 })]
-    [InlineData("Years 1 – 3 Concert", new[] { 1, 2, 3 })] // en dash
-    [InlineData("Years 2 to 4 Swimming", new[] { 2, 3, 4 })]
-    [InlineData("Year 1 and Year 2 Mass", new[] { 1, 2 })]
-    [InlineData("Year 1, 3 Assembly", new[] { 1, 3 })]
-    [InlineData("Year 1/2 Play", new[] { 1, 2 })]
-    [InlineData("Y1 Assembly", new[] { 1 })]
-    [InlineData("Yr 4 Trip", new[] { 4 })]
-    [InlineData("YEAR 6 Graduation", new[] { 6 })]
-    [InlineData("Year 10 meeting", new[] { 10 })] // not Year 1
-    [InlineData("Year 2 Roses: Book change", new[] { 2 })]
-    public void YearGroupsInTitle_ParsesTheNamedYears(string title, int[] expected)
-    {
-        Assert.Equal(expected.OrderBy(n => n), SchoolProfile.YearGroupsInTitle(title).OrderBy(n => n));
-    }
-
-    [Theory]
-    [InlineData("Field Day")]
-    [InlineData("Whole school Mass")]
-    [InlineData("Holiday 3 days")]       // "y" inside a word is not a year prefix
-    [InlineData("Christmas Concert 2026")]
-    [InlineData("Year 2026 calendar")]   // four digits is a calendar year, not a year group
-    [InlineData("")]
-    public void YearGroupsInTitle_IsEmptyForWholeSchoolTitles(string title)
-    {
-        Assert.Empty(SchoolProfile.YearGroupsInTitle(title));
-    }
-
-    [Theory]
-    [InlineData("Outing: Zoo Year 1", 2, true)]
-    [InlineData("Y1 Assembly", 2, true)]
-    [InlineData("Year 10 meeting", 2, true)]
-    [InlineData("Year 10 meeting", 1, true)]   // "Year 1" must not match inside "Year 10"
-    [InlineData("Years 1 & 2 Sports Day", 2, false)]
-    [InlineData("Years 1-3 Concert", 2, false)] // her year is inside the range
-    [InlineData("Year 1 and Year 2 Mass", 2, false)]
-    [InlineData("Year 2 Roses: Book change", 2, false)]
-    [InlineData("Field Day", 2, false)]        // whole-school
-    [InlineData("Years 3-5 Swimming", 2, true)]
-    [InlineData("Outing: Zoo Year 1", 1, false)]
-    public void IsForOtherYearGroupsOnly_OnlyFlagsTitlesThatExcludeHerYear(string title, int currentYear, bool expected)
-    {
-        Assert.Equal(expected, SchoolProfile.IsForOtherYearGroupsOnly(title, currentYear));
-    }
-
-    [Theory]
-    [InlineData("Year 1+2 Sports Day", new[] { 1, 2 })]
-    [InlineData("Years 1 + 2 Sports Day", new[] { 1, 2 })]
-    [InlineData("Years 1 or 2 trip", new[] { 1, 2 })]
-    [InlineData("Years 1 — 2", new[] { 1, 2 })]               // em dash is a range
-    [InlineData("Years 1—3 Concert", new[] { 1, 2, 3 })]
-    [InlineData("Years 1 or 3 trip", new[] { 1, 3 })]          // "or" lists, it doesn't span
-    [InlineData("Year 1+3 relay", new[] { 1, 3 })]             // "+" lists, it doesn't span
-    public void YearGroupsInTitle_ParsesPlusOrAndEmDashSeparators(string title, int[] expected)
-    {
-        Assert.Equal(expected.OrderBy(n => n), SchoolProfile.YearGroupsInTitle(title).OrderBy(n => n));
-    }
-
-    [Theory]
-    [InlineData("Swimming (Year 1 onwards)", 1)]
-    [InlineData("Years 1+ assembly", 1)]
-    [InlineData("Y3+ Chess club", 3)]
-    [InlineData("Year 1 and above", 1)]
-    [InlineData("Year 4 and up: Sports", 4)]
-    [InlineData("Year 5 and over", 5)]
-    [InlineData("Year 2 and older", 2)]
-    [InlineData("Year 3 upwards", 3)]
-    [InlineData("Year 1 or above", 1)]
-    [InlineData("Year 1 or older", 1)]
-    [InlineData("YEAR 6 ONWARDS", 6)]
-    [InlineData("Years 1 & 2 onwards", 1)]                     // open end continues from the last number
-    public void YearGroupsInTitle_OpenEndedTitlesRunUpToYear13(string title, int lowest)
-    {
-        Assert.Equal(Enumerable.Range(lowest, 13 - lowest + 1), SchoolProfile.YearGroupsInTitle(title).OrderBy(n => n));
-    }
-
-    [Theory]
-    [InlineData("Year 10 meeting", new[] { 10 })]
-    [InlineData("Year 10+ revision", new[] { 10, 11, 12, 13 })]
-    [InlineData("Year 1 and Year 2 Mass", new[] { 1, 2 })]      // "and" + another year is a list, not "and up"
-    [InlineData("Year 1 and upstairs tour", new[] { 1 })]       // "up" must be a whole word
-    public void YearGroupsInTitle_OpenEndedSuffixesDoNotOverreach(string title, int[] expected)
-    {
-        Assert.Equal(expected.OrderBy(n => n), SchoolProfile.YearGroupsInTitle(title).OrderBy(n => n));
-    }
-
-    [Theory]
-    [InlineData("Swimming (Year 1 onwards)")]
-    [InlineData("Years 1+ assembly")]
-    [InlineData("Year 1 and above")]
-    [InlineData("Year 1+2 Sports Day")]
-    [InlineData("Years 1 or 2 trip")]
-    [InlineData("Years 1 — 2")]
-    public void IsForOtherYearGroupsOnly_JointAndOpenEndedTitlesIncludingYear2_AreKeptForYear2(string title)
-    {
-        Assert.False(SchoolProfile.IsForOtherYearGroupsOnly(title, 2));
-    }
-
-    [Theory]
-    [InlineData("Year 3 onwards Chess")]      // open-ended, but starts above her
-    [InlineData("Years 3+ assembly")]
-    [InlineData("Year 1+3 relay")]
-    [InlineData("Years 1 or 3 trip")]
-    public void IsForOtherYearGroupsOnly_SeparatorsAndOpenEndsStillFlagTitlesThatSkipHerYear(string title)
-    {
-        Assert.True(SchoolProfile.IsForOtherYearGroupsOnly(title, 2));
-    }
-
     // ---- Planning date (summer break looks ahead to the coming year) ----
 
     [Theory]
@@ -255,9 +142,7 @@ public class SchoolProfileTests
 
         Assert.Equal(1, SchoolProfile.YearGroup(july));
         Assert.Equal(2, SchoolProfile.YearGroup(SchoolProfile.PlanningDate(july)));
-        // So in July a Year 1 event is the finished year's, and a Year 2 event is hers
-        Assert.True(SchoolProfile.IsForOtherYearGroupsOnly("Outing: Zoo Year 1", SchoolProfile.YearGroup(SchoolProfile.PlanningDate(july))));
-        Assert.False(SchoolProfile.IsForOtherYearGroupsOnly("Year 2 Welcome Day", SchoolProfile.YearGroup(SchoolProfile.PlanningDate(july))));
+        Assert.Equal("Year 2 (Roses class)", SchoolProfile.YearAndClass(SchoolProfile.PlanningDate(july)));
     }
 
     // ---- Prompts ----

@@ -42,24 +42,6 @@ public class GoogleCalendarService : ICalendarService
     public Task ProcessEventsAsync(List<CalendarEventInfo> events, string emailId) =>
         ProcessEventsCoreAsync(events, emailId, _alfredOptions.SharedCalendarId, tagAsAlfred: false);
 
-    // School-rescan mode: only Create actions (replaying an old email's updates or
-    // deletions could clobber later changes), deduped as usual. Returns what was added.
-    public async Task<List<CalendarEventInfo>> CreateSchoolEventsAsync(List<CalendarEventInfo> events, string emailId)
-    {
-        var created = new List<CalendarEventInfo>();
-        var toCreate = events.Where(e => e.Action == CalendarEventAction.Create).ToList();
-        if (toCreate.Count == 0) return created;
-
-        var calendarService = CreateCalendarService();
-        foreach (var eventInfo in toCreate)
-        {
-            eventInfo.SubjectHash = ComputeHash($"{eventInfo.Title}_{eventInfo.Date:yyyy-MM-dd}");
-            if (await CreateEventAsync(calendarService, eventInfo, emailId, _alfredOptions.SharedCalendarId, tagAsAlfred: false))
-                created.Add(eventInfo);
-        }
-        return created;
-    }
-
     public Task ProcessPersonalEventsAsync(List<CalendarEventInfo> events, string emailId) =>
         ProcessEventsCoreAsync(events, emailId, _alfredOptions.PersonalCalendarId, tagAsAlfred: true);
 
@@ -233,9 +215,13 @@ public class GoogleCalendarService : ICalendarService
         return events;
     }
 
+    // Reused across calls — a reset deletes events one by one, and a fresh service per
+    // call would pay an OAuth token refresh for every event
+    private CalendarService? _schoolDeleteService;
+
     public async Task DeleteSchoolEventAsync(string eventId)
     {
-        var calendarService = CreateCalendarService();
+        var calendarService = _schoolDeleteService ??= CreateCalendarService();
         await calendarService.Events.Delete(_alfredOptions.SharedCalendarId, eventId).ExecuteAsync();
         _logger.LogInformation("Deleted school event {EventId}", eventId);
     }

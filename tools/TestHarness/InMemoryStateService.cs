@@ -503,6 +503,9 @@ public class InMemoryStateService : IStateService
         return Task.CompletedTask;
     }
 
+    public Task<List<CalendarEventEntity>> GetAllCalendarEventMappingsAsync() =>
+        Task.FromResult(_events.Values.ToList());
+
     public Task DeleteCalendarEventMappingAsync(string subjectHash)
     {
         _events.Remove(subjectHash);

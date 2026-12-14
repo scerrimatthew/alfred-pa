@@ -584,6 +584,29 @@ public class TableStorageStateServiceTests
         Assert.Null(await _service.GetCalendarEventMappingAsync("hash1"));
     }
 
+    [Fact]
+    public async Task GetAllCalendarEventMappings_ReturnsEveryEventsRow_IncludingSeveralForOneEvent()
+    {
+        var date = new DateTimeOffset(2026, 9, 10, 0, 0, 0, TimeSpan.Zero);
+        await _service.SaveCalendarEventMappingAsync("hash1", "gev-1", "m1", "Outing: Zoo", date);
+        await _service.SaveCalendarEventMappingAsync("hash2", "gev-2", "m2", "Concert", date.AddDays(5));
+        // A moved event keeps its id under a second title/date hash
+        await _service.SaveCalendarEventMappingAsync("hash3", "gev-1", "m3", "Outing: Zoo (moved)", date.AddDays(1));
+        // A stray row outside the "events" partition is not a mapping
+        _calendarEvents.Add(new CalendarEventEntity { PartitionKey = "other", RowKey = "x", GoogleEventId = "gev-x" });
+
+        var all = await _service.GetAllCalendarEventMappingsAsync();
+
+        Assert.Equal(new[] { "hash1", "hash2", "hash3" }, all.Select(m => m.RowKey).OrderBy(k => k).ToArray());
+        Assert.Equal(new[] { "gev-1", "gev-1", "gev-2" }, all.Select(m => m.GoogleEventId).OrderBy(k => k).ToArray());
+    }
+
+    [Fact]
+    public async Task GetAllCalendarEventMappings_EmptyTable_ReturnsNothing()
+    {
+        Assert.Empty(await _service.GetAllCalendarEventMappingsAsync());
+    }
+
     // ---- AI news rules and reported stories ----
 
     [Fact]

@@ -115,10 +115,10 @@ public class EmailMonitorFunction
     // functionTimeout — a host kill mid-batch would fire no catch and repeat the batch
     internal static readonly TimeSpan SchoolRescanTimeBudget = TimeSpan.FromMinutes(5);
 
-    // "/school-rescan" sweep: re-summarize this school year's (already processed) school
-    // emails under the current year-group prompt, quietly. Only Create actions for upcoming
-    // dates are applied (deduped as usual) — replaying an old email's updates/deletions
-    // could clobber later changes. Stored summaries are refreshed with ProcessedAt
+    // "/school-rescan" sweep: after the school calendar is wiped of Alfred's events,
+    // re-summarize this school year's (already processed) school emails under the current
+    // year-group prompt, quietly, replaying each email's calendar actions for upcoming
+    // dates in order — so the calendar ends up as if Alfred had been right all along. Stored summaries are refreshed with ProcessedAt
     // backdated to the receive date, so old mail never shows up as "today's" in the
     // digest. No alerts, no label or read-state changes. Progress is saved after every
     // email, and only while the marker is still this sweep's (cancel/restart win).
@@ -135,12 +135,20 @@ public class EmailMonitorFunction
             return;
         }
 
-        if (rescan is null) return;
+        // A reset whose wipe hasn't finished must not start rebuilding
+        if (rescan is null || rescan.DeletionPending) return;
 
         try
         {
             var maltaTz = TimeZoneInfo.FindSystemTimeZoneById("Europe/Malta");
             var todayMalta = TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow, maltaTz).Date;
+
+            // Fetching a batch downloads PDFs/linked docs — not worth it with no time left
+            if (runClock.Elapsed >= SchoolRescanTimeBudget)
+            {
+                _logger.LogInformation("School rescan: time budget already used this run, resuming next run");
+                return;
+            }
 
             var batch = await _gmailReader.GetSchoolRescanBatchAsync(rescan.WindowStart, rescan.LastMessageId, SchoolRescanBatchSize);
             var cutShort = false;
@@ -162,12 +170,9 @@ public class EmailMonitorFunction
 
                     // Past events stay as they are — only what's still ahead is worth adding
                     var upcoming = digest.CalendarEvents.Where(e => e.Date.Date >= todayMalta).ToList();
-                    var added = await _calendarService.CreateSchoolEventsAsync(upcoming, email.MessageId);
-                    foreach (var ev in added)
-                    {
-                        var line = $"{ev.Date:ddd d MMM}: {ev.Title}";
-                        rescan.AddedEvents = string.IsNullOrEmpty(rescan.AddedEvents) ? line : $"{rescan.AddedEvents}\n{line}";
-                    }
+                    // The calendar was wiped of Alfred's events first, so replaying each
+                    // email's creates/updates/cancellations in order rebuilds it faithfully
+                    await _calendarService.ProcessEventsAsync(upcoming, email.MessageId);
 
                     await _stateService.MarkEmailProcessedAsync(
                         email.MessageId, email.Subject, email.SenderName, digest.TelegramMessage, digest.Homework,
@@ -177,8 +182,11 @@ public class EmailMonitorFunction
                 }
                 catch (Exception ex)
                 {
-                    // One bad email shouldn't stall the sweep; it keeps its old summary
+                    // One bad email shouldn't stall the sweep; it keeps its old summary, but
+                    // the calendar was wiped, so its events may be missing — say so at the end
                     _logger.LogError(ex, "School rescan failed on {Subject} ({MessageId})", email.Subject, email.MessageId);
+                    var line = $"{email.Subject} ({TimeZoneInfo.ConvertTime(email.ReceivedDate, maltaTz):d MMM})";
+                    rescan.FailedEmails = string.IsNullOrEmpty(rescan.FailedEmails) ? line : $"{rescan.FailedEmails}\n{line}";
                 }
 
                 rescan.LastMessageId = email.MessageId;
@@ -199,13 +207,26 @@ public class EmailMonitorFunction
                 return;
             }
 
-            await _stateService.ClearSchoolRescanStateAsync();
             _logger.LogInformation("School rescan complete: {Count} emails re-read", rescan.ProcessedCount);
 
+            // Sent before clearing, so a failed send is retried next run
             if (long.TryParse(_options.PersonalTelegramChatId.Trim(), out var personalChatId))
             {
-                await _notificationService.SendMessageAsync(personalChatId, BuildSchoolRescanCompletionMessage(rescan, maltaTz, todayMalta));
+                var startOfToday = new DateTimeOffset(todayMalta, maltaTz.GetUtcOffset(todayMalta));
+                var alfredIds = (await _stateService.GetAllCalendarEventMappingsAsync())
+                    .Select(m => m.GoogleEventId).ToHashSet();
+                var rebuilt = (await _calendarService.GetSchoolEventsAsync(startOfToday, startOfToday.AddMonths(13)))
+                    .Where(e => alfredIds.Contains(e.Id))
+                    .Select(e => DescribeEvent(e, maltaTz))
+                    .ToList();
+
+                await _notificationService.SendMessageAsync(personalChatId,
+                    BuildSchoolRescanCompletionMessage(rescan, maltaTz, todayMalta, rebuilt));
             }
+
+            // A "/school-rescan confirm" that landed while finishing owns the marker now
+            if (!await IsStillThisSweepAsync(rescan)) return;
+            await _stateService.ClearSchoolRescanStateAsync();
         }
         catch (Exception ex)
         {
@@ -228,24 +249,41 @@ public class EmailMonitorFunction
 
     internal const int MaxListedRescanEvents = 30;
 
-    internal static string BuildSchoolRescanCompletionMessage(SchoolRescanStateEntity rescan, TimeZoneInfo maltaTz, DateTime todayMalta)
+    // "Mon 5 Oct: Concert" — Malta date for timed events, the all-day date otherwise
+    internal static string DescribeEvent(Google.Apis.Calendar.v3.Data.Event ev, TimeZoneInfo maltaTz)
     {
-        var added = (rescan.AddedEvents ?? "").Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        var when = ev.Start?.DateTimeDateTimeOffset is { } dt
+            ? TimeZoneInfo.ConvertTime(dt, maltaTz).ToString("ddd d MMM")
+            : DateTime.TryParse(ev.Start?.Date, System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.None, out var d) ? d.ToString("ddd d MMM") : "?";
+        return $"{when}: {ev.Summary ?? "(untitled)"}";
+    }
+
+    internal static string BuildSchoolRescanCompletionMessage(SchoolRescanStateEntity rescan, TimeZoneInfo maltaTz, DateTime todayMalta, List<string> upcomingAlfredEvents)
+    {
         var message = new System.Text.StringBuilder(
-            $"🏫 School rescan finished — I re-read <b>{rescan.ProcessedCount}</b> school emails since "
+            $"🏫 School calendar rebuilt — I re-read <b>{rescan.ProcessedCount}</b> school emails since "
             + $"{TimeZoneInfo.ConvertTime(rescan.WindowStart, maltaTz):d MMM yyyy} as "
             + $"{SchoolProfile.YearAndClass(SchoolProfile.PlanningDate(todayMalta))} and refreshed the summaries I answer questions from.\n\n");
 
-        if (added.Length == 0)
+        var failed = (rescan.FailedEmails ?? "").Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        if (failed.Length > 0)
         {
-            message.Append("No upcoming events were missing from the school calendar.");
+            message.Append($"⚠️ I couldn't re-read {failed.Length} email(s), so their events may be missing — check these by hand:\n");
+            message.Append(string.Join("\n", failed.Select(l => $"• {System.Net.WebUtility.HtmlEncode(l)}")));
+            message.Append("\n\n");
+        }
+
+        if (upcomingAlfredEvents.Count == 0)
+        {
+            message.Append("No upcoming school events came out of them.");
         }
         else
         {
-            message.Append($"Added {added.Length} upcoming event(s) to the school calendar — worth a glance in case one was since cancelled:\n");
-            message.Append(string.Join("\n", added.Take(MaxListedRescanEvents).Select(l => $"• {System.Net.WebUtility.HtmlEncode(l)}")));
-            if (added.Length > MaxListedRescanEvents)
-                message.Append($"\n…and {added.Length - MaxListedRescanEvents} more.");
+            message.Append($"Upcoming school events on the calendar now ({upcomingAlfredEvents.Count}):\n");
+            message.Append(string.Join("\n", upcomingAlfredEvents.Take(MaxListedRescanEvents).Select(l => $"• {System.Net.WebUtility.HtmlEncode(l)}")));
+            if (upcomingAlfredEvents.Count > MaxListedRescanEvents)
+                message.Append($"\n…and {upcomingAlfredEvents.Count - MaxListedRescanEvents} more.");
         }
         return message.ToString();
     }

@@ -1078,6 +1078,17 @@ public class TableStorageStateService : IStateService
         _logger.LogInformation("Saved calendar event mapping: {Title} -> {EventId}", title, googleEventId);
     }
 
+    public async Task<List<CalendarEventEntity>> GetAllCalendarEventMappingsAsync()
+    {
+        var tableClient = _tableServiceClient.GetTableClient(CalendarEventsTable);
+        await tableClient.CreateIfNotExistsAsync();
+
+        var results = new List<CalendarEventEntity>();
+        await foreach (var entity in tableClient.QueryAsync<CalendarEventEntity>(e => e.PartitionKey == "events"))
+            results.Add(entity);
+        return results;
+    }
+
     public async Task DeleteCalendarEventMappingAsync(string subjectHash)
     {
         var tableClient = _tableServiceClient.GetTableClient(CalendarEventsTable);
