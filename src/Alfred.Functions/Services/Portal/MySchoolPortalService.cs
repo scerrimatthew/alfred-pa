@@ -138,6 +138,17 @@ public partial class MySchoolPortalService : IMySchoolPortalService
     public async Task<List<LinkedDocument>> FetchPdfAttachmentsAsync(PortalEntryContent content, CancellationToken cancellationToken = default)
     {
         var documents = new List<LinkedDocument>();
+
+        // Only PDFs are read; record what else an entry links to (host + file type only — the
+        // query string carries signed S3 tokens) so unread attachment kinds show up in the logs
+        foreach (var link in content.Links.Where(l => !IsPdf(l.Url)))
+        {
+            var (host, type) = Uri.TryCreate(link.Url, UriKind.Absolute, out var uri)
+                ? (uri.Host, Path.GetExtension(uri.AbsolutePath) is { Length: > 0 } ext ? ext.ToLowerInvariant() : "(none)")
+                : ("(relative)", "(unknown)");
+            _logger.LogInformation("MySchool: not reading attachment {Title} ({Host}, type {Type})", link.Text, host, type);
+        }
+
         foreach (var link in content.Links.Where(l => IsPdf(l.Url)).Take(MaxPdfAttempts))
         {
             // The cap counts PDFs actually read, so a broken link doesn't use up a slot
@@ -170,12 +181,18 @@ public partial class MySchoolPortalService : IMySchoolPortalService
                 }
 
                 var bytes = buffer.ToArray();
+                var text = _pdfExtractor.ExtractText(bytes, link.Text);
+                if (string.IsNullOrWhiteSpace(text))
+                {
+                    // Likely a scanned page: no text layer for the summarizer to read
+                    _logger.LogInformation("MySchool: PDF {Title} has no extractable text ({Bytes} bytes)", link.Text, bytes.Length);
+                }
                 documents.Add(new LinkedDocument
                 {
                     Title = link.Text,
                     Url = link.Url,
                     Source = LinkedDocumentSource.BodyLink,
-                    ExtractedText = _pdfExtractor.ExtractText(bytes, link.Text),
+                    ExtractedText = text,
                 });
             }
             catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)

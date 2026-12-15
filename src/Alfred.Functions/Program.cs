@@ -10,6 +10,7 @@ using Azure.Data.Tables;
 using Microsoft.Azure.Functions.Worker;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 
 var host = new HostBuilder()
     .ConfigureFunctionsWorkerDefaults()
@@ -42,6 +43,9 @@ var host = new HostBuilder()
         // Resolved by the webhook for /portal-scan
         services.AddTransient<Alfred.Functions.Functions.PortalMonitorFunction>();
     })
+    // School/portal Information logs reach App Insights; everything else stays Warning+ there
+    // (see DiagnosticLogCategories for why it's an allowlist)
+    .ConfigureLogging(logging => logging.AddAlfredDiagnosticLogForwarding())
     .Build();
 
 host.Run();

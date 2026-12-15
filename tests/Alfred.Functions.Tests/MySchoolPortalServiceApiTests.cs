@@ -7,6 +7,7 @@ using Alfred.Functions.Models;
 using Alfred.Functions.Services.Pdf;
 using Alfred.Functions.Services.Portal;
 using Alfred.Functions.Tests.Support;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
 using NSubstitute.ExceptionExtensions;
@@ -60,12 +61,12 @@ public class MySchoolPortalServiceApiTests
         return response;
     }
 
-    private MySchoolPortalService CreateService(Action<MySchoolOptions>? mutate = null)
+    private MySchoolPortalService CreateService(Action<MySchoolOptions>? mutate = null, ILogger<MySchoolPortalService>? logger = null)
     {
         var options = new MySchoolOptions { Email = "parent@example.test", Password = "p@ss&word", BaseUrl = BaseUrl + "/" };
         mutate?.Invoke(options);
         return new MySchoolPortalService(
-            Microsoft.Extensions.Options.Options.Create(options), _pdf, NullLogger<MySchoolPortalService>.Instance)
+            Microsoft.Extensions.Options.Options.Create(options), _pdf, logger ?? NullLogger<MySchoolPortalService>.Instance)
         {
             HandlerFactory = () => _http,
         };
@@ -640,6 +641,127 @@ public class MySchoolPortalServiceApiTests
 
         Assert.Empty(documents);
         Assert.Empty(_http.Requests);
+    }
+
+    // ---------- attachment logging ----------
+
+    private sealed record LogEntry(LogLevel Level, string Message, IReadOnlyDictionary<string, object?> State);
+
+    // Records each log call's level, rendered message and structured properties
+    private sealed class CapturingLogger : ILogger<MySchoolPortalService>
+    {
+        public List<LogEntry> Entries { get; } = [];
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            var props = state is IEnumerable<KeyValuePair<string, object?>> kvs
+                ? kvs.ToDictionary(kv => kv.Key, kv => kv.Value)
+                : new Dictionary<string, object?>();
+            Entries.Add(new LogEntry(logLevel, formatter(state, exception), props));
+        }
+
+        public LogEntry Single(string messagePrefix) =>
+            Assert.Single(Entries, e => e.Message.StartsWith(messagePrefix, StringComparison.Ordinal));
+    }
+
+    private const string SignedToken = "SIGNED-TOKEN-7f3a9c";
+
+    [Fact]
+    public async Task FetchPdfAttachments_NonPdfLinks_LogHostAndLowercasedTypeButNeverTheQueryString()
+    {
+        var logger = new CapturingLogger();
+        var documents = await CreateService(logger: logger).FetchPdfAttachmentsAsync(new PortalEntryContent("body",
+        [
+            new PortalLink("Class photo", $"https://bucket.example.test/u/1/Photo.JPG?X-Amz-Signature={SignedToken}&X-Amz-Credential={SignedToken}"),
+            new PortalLink("Worksheet", $"https://docs.example.test/files/sheet.docx?token={SignedToken}"),
+        ]));
+
+        Assert.Empty(documents);
+        Assert.Empty(_http.Requests);
+
+        var photo = logger.Single("MySchool: not reading attachment Class photo");
+        Assert.Equal(LogLevel.Information, photo.Level);
+        Assert.Equal("bucket.example.test", photo.State["Host"]);
+        Assert.Equal(".jpg", photo.State["Type"]);
+        Assert.Equal("MySchool: not reading attachment Class photo (bucket.example.test, type .jpg)", photo.Message);
+
+        var sheet = logger.Single("MySchool: not reading attachment Worksheet");
+        Assert.Equal("docs.example.test", sheet.State["Host"]);
+        Assert.Equal(".docx", sheet.State["Type"]);
+
+        // The signed S3 token must not leak through the rendered message or any structured property
+        Assert.All(logger.Entries, e =>
+        {
+            Assert.DoesNotContain(SignedToken, e.Message);
+            Assert.DoesNotContain(e.State.Values, v => v?.ToString()?.Contains(SignedToken) == true);
+        });
+    }
+
+    [Fact]
+    public async Task FetchPdfAttachments_NonPdfLinkWithoutExtension_LogsTypeNone()
+    {
+        var logger = new CapturingLogger();
+        await CreateService(logger: logger).FetchPdfAttachmentsAsync(new PortalEntryContent("body",
+            [new PortalLink("Video", $"https://video.example.test/watch?v={SignedToken}")]));
+
+        var entry = logger.Single("MySchool: not reading attachment Video");
+        Assert.Equal(LogLevel.Information, entry.Level);
+        Assert.Equal("video.example.test", entry.State["Host"]);
+        Assert.Equal("(none)", entry.State["Type"]);
+        Assert.DoesNotContain(SignedToken, entry.Message);
+    }
+
+    [Fact]
+    public async Task FetchPdfAttachments_NonAbsoluteLink_LogsRelativeHostAndUnknownType()
+    {
+        var logger = new CapturingLogger();
+        var documents = await CreateService(logger: logger).FetchPdfAttachmentsAsync(new PortalEntryContent("body",
+            [new PortalLink("Odd link", "not a url at all.docx")]));
+
+        Assert.Empty(documents);
+        Assert.Empty(_http.Requests);
+        var entry = logger.Single("MySchool: not reading attachment Odd link");
+        Assert.Equal("(relative)", entry.State["Host"]);
+        Assert.Equal("(unknown)", entry.State["Type"]);
+    }
+
+    [Fact]
+    public async Task FetchPdfAttachments_PdfLinks_AreNotLoggedAsUnreadAttachments()
+    {
+        var logger = new CapturingLogger();
+        _http.RouteResponder("GET /files/notes.pdf", _ => Pdf([1, 2]));
+        _pdf.ExtractText(Arg.Any<byte[]>(), "Notes").Returns("text");
+
+        await CreateService(logger: logger).FetchPdfAttachmentsAsync(new PortalEntryContent("body",
+            [new PortalLink("Notes", "https://bucket.example.test/files/notes.pdf")]));
+
+        Assert.DoesNotContain(logger.Entries, e => e.Message.StartsWith("MySchool: not reading attachment", StringComparison.Ordinal));
+        Assert.DoesNotContain(logger.Entries, e => e.Message.Contains("no extractable text", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("   \n\t ")]
+    public async Task FetchPdfAttachments_PdfWithNoExtractableText_IsStillReturnedAndLogged(string extracted)
+    {
+        var logger = new CapturingLogger();
+        var bytes = new byte[] { 7, 7, 7, 7, 7 };
+        _http.RouteResponder("GET /files/scan.pdf", _ => Pdf(bytes));
+        _pdf.ExtractText(Arg.Any<byte[]>(), "Scanned sheet").Returns(extracted);
+
+        var documents = await CreateService(logger: logger).FetchPdfAttachmentsAsync(new PortalEntryContent("body",
+            [new PortalLink("Scanned sheet", "https://bucket.example.test/files/scan.pdf")]));
+
+        var doc = Assert.Single(documents);
+        Assert.Equal("Scanned sheet", doc.Title);
+        Assert.Equal(extracted, doc.ExtractedText);
+        var entry = logger.Single("MySchool: PDF Scanned sheet has no extractable text");
+        Assert.Equal(LogLevel.Information, entry.Level);
+        Assert.Equal(5, entry.State["Bytes"]);
+        Assert.Equal("MySchool: PDF Scanned sheet has no extractable text (5 bytes)", entry.Message);
     }
 
     [Fact]
