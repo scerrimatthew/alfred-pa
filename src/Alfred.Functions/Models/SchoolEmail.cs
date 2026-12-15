@@ -16,6 +16,8 @@ public class SchoolEmail
     // Raw List-Unsubscribe header (mailto/https targets) and whether RFC 8058 one-click applies
     public string? ListUnsubscribe { get; set; }
     public bool ListUnsubscribeOneClick { get; set; }
+    // School emails only: which child it's about — "Aurora", or null for Valentina
+    public string? Child { get; set; }
 }
 
 public class LinkedDocument

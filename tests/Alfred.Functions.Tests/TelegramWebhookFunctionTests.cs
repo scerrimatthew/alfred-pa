@@ -584,7 +584,10 @@ public class TelegramWebhookFunctionTests
     }
 
     // The year group the rescan plans for: next year's during July/August, else today's
-    private static string YearLabel() => SchoolProfile.YearAndClass(SchoolProfile.PlanningDate(TodayMalta()));
+    // The rescan covers both girls: Valentina's year/class and Aurora's stage for the planned year
+    private static string YearLabel() =>
+        $"{SchoolProfile.YearAndClass(SchoolProfile.PlanningDate(TodayMalta()))} (Valentina) "
+        + $"and {AuroraSchoolProfile.Stage(SchoolProfile.PlanningDate(TodayMalta()))} (Aurora)";
 
     private static Event AllDaySchoolEvent(string id, string? summary, string date = "2100-05-10") =>
         new() { Id = id, Summary = summary, Start = new EventDateTime { Date = date } };

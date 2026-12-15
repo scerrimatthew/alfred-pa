@@ -188,6 +188,140 @@ public class GmailReaderServiceApiTests
         Assert.InRange(epoch, expected - 300, expected + 300);
     }
 
+    // ---- Both girls' schools (Valentina's sender + Aurora's) ----
+
+    private const string ValentinaSender = "noreply@myschoolmanagement.com";
+    private const string AuroraSender = "mis.noreply@gov.mt";
+
+    [Fact]
+    public async Task GetNewEmails_QueriesBothSchoolSendersAsOneOrGroup()
+    {
+        _http.Route("GET /gmail/v1/users/me/messages", ListJson(null));
+
+        await CreateReader().GetNewEmailsAsync();
+
+        var query = ListQuery();
+        Assert.StartsWith($"{{from:{ValentinaSender} from:{AuroraSender}}} after:", query);
+    }
+
+    [Fact]
+    public async Task GetNewEmails_UnreadOnlyMode_KeepsTheOrGroupIntact()
+    {
+        _http.Route("GET /gmail/v1/users/me/messages", ListJson(null));
+
+        await CreateReader(o => o.IncludeReadEmails = false).GetNewEmailsAsync();
+
+        Assert.StartsWith($"is:unread {{from:{ValentinaSender} from:{AuroraSender}}} after:", ListQuery());
+    }
+
+    [Fact]
+    public async Task GetNewEmails_NoAuroraSender_IsThePlainSingleSenderQuery()
+    {
+        _http.Route("GET /gmail/v1/users/me/messages", ListJson(null));
+
+        await CreateReader(o => o.AuroraSchoolEmailSender = "").GetNewEmailsAsync();
+
+        var query = ListQuery();
+        Assert.StartsWith($"from:{ValentinaSender} after:", query);
+        Assert.DoesNotContain("{", query);
+        Assert.DoesNotContain(AuroraSender, query);
+    }
+
+    [Fact]
+    public async Task GetNewEmails_AuroraSenderSameAsValentinas_QueriesItOnce()
+    {
+        _http.Route("GET /gmail/v1/users/me/messages", ListJson(null));
+
+        await CreateReader(o => o.AuroraSchoolEmailSender = " NoReply@MySchoolManagement.com ").GetNewEmailsAsync();
+
+        Assert.StartsWith($"from:{ValentinaSender} after:", ListQuery());
+    }
+
+    [Fact]
+    public async Task GetNewPersonalEmails_ExcludesBothSchoolSenders()
+    {
+        _http.Route("GET /gmail/v1/users/me/messages", ListJson(null));
+
+        await CreateReader().GetNewPersonalEmailsAsync();
+
+        // Aurora's school mail belongs to the school pipeline, never to personal triage
+        Assert.StartsWith(
+            $"in:inbox -from:{ValentinaSender} -from:{AuroraSender} -category:promotions -category:social after:",
+            ListQuery());
+    }
+
+    [Fact]
+    public async Task GetNewPersonalEmails_NoAuroraSender_ExcludesOnlyValentinas()
+    {
+        _http.Route("GET /gmail/v1/users/me/messages", ListJson(null));
+
+        await CreateReader(o => o.AuroraSchoolEmailSender = "").GetNewPersonalEmailsAsync();
+
+        var query = ListQuery();
+        Assert.StartsWith($"in:inbox -from:{ValentinaSender} -category:promotions", query);
+        Assert.DoesNotContain(AuroraSender, query);
+    }
+
+    [Fact]
+    public async Task GetBackfillBatch_ExcludesBothSchoolSenders()
+    {
+        _http.Route("GET /gmail/v1/users/me/messages", ListJson(null));
+
+        await CreateReader().GetBackfillBatchAsync(new DateTimeOffset(2026, 6, 1, 0, 0, 0, TimeSpan.Zero), batchSize: 5);
+
+        Assert.StartsWith(
+            $"in:inbox -from:{ValentinaSender} -from:{AuroraSender} -category:promotions -category:social after:",
+            ListQuery());
+    }
+
+    [Fact]
+    public async Task GetSchoolRescanBatch_RereadsBothSchoolsMail()
+    {
+        _http.Route("GET /gmail/v1/users/me/messages", ListJson(null));
+
+        await CreateReader().GetSchoolRescanBatchAsync(RescanWindowStart, afterMessageId: null, batchSize: 2);
+
+        Assert.Equal(
+            $"{{from:{ValentinaSender} from:{AuroraSender}}} after:{RescanWindowStart.ToUnixTimeSeconds()}",
+            ListQuery());
+    }
+
+    // With no school sender at all, an empty sender filter would match the whole inbox —
+    // the school fetches must not query Gmail
+    private static void NoSchoolSenders(AlfredOptions o)
+    {
+        o.SchoolEmailSender = "";
+        o.AuroraSchoolEmailSender = "  ";
+    }
+
+    [Fact]
+    public async Task GetNewEmails_NoSchoolSenderConfigured_ReturnsNothingWithoutCallingGmail()
+    {
+        _http.Route("GET /gmail/v1/users/me/messages", ListJson(null, ("m1", "t1")));
+        _http.Route("GET /gmail/v1/users/me/messages/m1", FullMessageJson("m1", "t1"));
+        _state.IsEmailProcessedAsync(Arg.Any<string>()).Returns(false);
+
+        var emails = await CreateReader(NoSchoolSenders).GetNewEmailsAsync();
+
+        Assert.Empty(emails);
+        Assert.Empty(_http.Requests);
+        await _state.DidNotReceiveWithAnyArgs().IsEmailProcessedAsync(default!);
+    }
+
+    [Fact]
+    public async Task GetSchoolRescanBatch_NoSchoolSenderConfigured_EndsTheSweepWithoutCallingGmail()
+    {
+        RouteRescanWindow();
+
+        var batch = await CreateReader(NoSchoolSenders)
+            .GetSchoolRescanBatchAsync(RescanWindowStart, afterMessageId: "m-1", batchSize: 2);
+
+        Assert.Empty(batch.Emails);
+        Assert.Null(batch.LastMessageId);
+        Assert.False(batch.HasMore); // no more to do: the sweep completes instead of spinning
+        Assert.Empty(_http.Requests);
+    }
+
     // ---- Backfill batching ----
 
     [Fact]

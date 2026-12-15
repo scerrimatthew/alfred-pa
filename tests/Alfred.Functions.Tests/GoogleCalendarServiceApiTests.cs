@@ -113,6 +113,40 @@ public class GoogleCalendarServiceApiTests
     }
 
     [Fact]
+    public async Task AurorasEvent_IsInsertedEvenWhenValentinasSameEventIsThere()
+    {
+        // Both schools close for Carnival: one entry per girl on the shared calendar
+        _http.Route("POST /calendars/", """{"id":"gev-aurora"}""");
+        _http.Route("GET /calendars/", EventsListJson("Holiday: Carnival"));
+
+        await _service.ProcessEventsAsync([EventInfo(title: "Aurora: Holiday: Carnival")], "email-a");
+
+        var inserted = JsonDocument.Parse(InsertRequest().Body!).RootElement;
+        Assert.Equal("Aurora: Holiday: Carnival", inserted.GetProperty("summary").GetString());
+    }
+
+    [Fact]
+    public async Task ValentinasEvent_IsInsertedEvenWhenAurorasSameEventIsThere()
+    {
+        _http.Route("POST /calendars/", """{"id":"gev-valentina"}""");
+        _http.Route("GET /calendars/", EventsListJson("Aurora: Holiday: Carnival"));
+
+        await _service.ProcessEventsAsync([EventInfo(title: "Holiday: Carnival")], "email-v");
+
+        Assert.Single(_http.Requests, r => r.Method == HttpMethod.Post);
+    }
+
+    [Fact]
+    public async Task AurorasEventAlreadyOnTheCalendar_SkipsTheInsert()
+    {
+        _http.Route("GET /calendars/", EventsListJson("Aurora: Carnival Party"));
+
+        await _service.ProcessEventsAsync([EventInfo(title: "Aurora: Activity: Carnival Party")], "email-a");
+
+        Assert.DoesNotContain(_http.Requests, r => r.Method == HttpMethod.Post);
+    }
+
+    [Fact]
     public async Task UnrelatedEventInTheSameWindow_DoesNotBlockTheInsert()
     {
         // The regression the two-thirds similarity rule fixed: two different bills, same week

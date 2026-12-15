@@ -43,6 +43,12 @@ public class MailingListHygieneFunction
         {
             var candidates = await _stateService.GetUnsubscribeCandidatesAsync(
                 MinEmailsBeforeProposing, MaxProposalsPerRun);
+            // A school sender (e.g. Aurora's MIS, once seen by the personal monitor) is never
+            // an unsubscribe candidate, whatever its old personal-triage tally says
+            var schoolSenders = _options.SchoolEmailSenders;
+            candidates = candidates
+                .Where(c => !schoolSenders.Contains(c.SenderEmail.Trim(), StringComparer.OrdinalIgnoreCase))
+                .ToList();
 
             if (candidates.Count == 0)
             {

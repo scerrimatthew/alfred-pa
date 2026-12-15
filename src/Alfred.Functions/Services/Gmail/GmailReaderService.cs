@@ -40,8 +40,11 @@ public partial class GmailReaderService : IGmailReaderService
 
     public async Task<List<SchoolEmail>> GetNewEmailsAsync()
     {
+        // No school sender configured: an empty sender filter would match the whole inbox
+        if (_alfredOptions.SchoolEmailSenders.Count == 0) return [];
+
         var afterEpoch = DateTimeOffset.UtcNow.AddHours(-_alfredOptions.LookbackHours).ToUnixTimeSeconds();
-        var query = $"{UnreadFilter}from:{_alfredOptions.SchoolEmailSender} after:{afterEpoch}";
+        var query = $"{UnreadFilter}{_alfredOptions.SchoolSenderQuery} after:{afterEpoch}";
 
         return await FetchNewEmailsAsync(
             query,
@@ -57,7 +60,7 @@ public partial class GmailReaderService : IGmailReaderService
             : _alfredOptions.LookbackHours;
         var afterEpoch = DateTimeOffset.UtcNow.AddHours(-lookbackHours).ToUnixTimeSeconds();
         // Everything in the inbox except school mail; promotions/social tabs are noise not worth a Claude call
-        var query = $"{UnreadFilter}in:inbox -from:{_alfredOptions.SchoolEmailSender} -category:promotions -category:social after:{afterEpoch}";
+        var query = $"{UnreadFilter}in:inbox {_alfredOptions.SchoolSenderExclusion} -category:promotions -category:social after:{afterEpoch}";
 
         return await FetchNewEmailsAsync(
             query,
@@ -135,7 +138,7 @@ public partial class GmailReaderService : IGmailReaderService
         var gmailService = CreateGmailService();
         var afterEpoch = oldestDate.ToUnixTimeSeconds();
         // Same shape as the personal monitor query, but read state is irrelevant here
-        var query = $"in:inbox -from:{_alfredOptions.SchoolEmailSender} -category:promotions -category:social after:{afterEpoch}";
+        var query = $"in:inbox {_alfredOptions.SchoolSenderExclusion} -category:promotions -category:social after:{afterEpoch}";
 
         _logger.LogInformation("Backfill query: {Query} (batch {Batch})", query, batchSize);
 
@@ -185,10 +188,13 @@ public partial class GmailReaderService : IGmailReaderService
     // (deleted email) the batch is empty, which ends the sweep rather than restarting it.
     public async Task<SchoolRescanBatch> GetSchoolRescanBatchAsync(DateTimeOffset windowStart, string? afterMessageId, int batchSize)
     {
+        // No school sender configured: nothing to rescan (an empty filter would match everything)
+        if (_alfredOptions.SchoolEmailSenders.Count == 0) return new SchoolRescanBatch([], null, false);
+
         const int maxRefsToScan = 2000;
 
         var gmailService = CreateGmailService();
-        var query = $"from:{_alfredOptions.SchoolEmailSender} after:{windowStart.ToUnixTimeSeconds()}";
+        var query = $"{_alfredOptions.SchoolSenderQuery} after:{windowStart.ToUnixTimeSeconds()}";
 
         _logger.LogInformation("School rescan query: {Query} (after {After}, batch {Batch})", query, afterMessageId, batchSize);
 

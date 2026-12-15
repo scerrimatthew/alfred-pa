@@ -289,8 +289,15 @@ public class GoogleCalendarService : ICalendarService
 
     internal static bool TitlesAreSimilar(string a, string b)
     {
-        var wordsA = ExtractSignificantWords(StripCategoryPrefix(a));
-        var wordsB = ExtractSignificantWords(StripCategoryPrefix(b));
+        // Both girls' school events share one calendar: Aurora's carry an "Aurora: " tag,
+        // Valentina's none. Events for different children are never the same event, even
+        // when the rest matches (a public holiday on both school calendars is two entries)
+        var (childA, restA) = SplitChildTag(a);
+        var (childB, restB) = SplitChildTag(b);
+        if (!string.Equals(childA, childB, StringComparison.OrdinalIgnoreCase)) return false;
+
+        var wordsA = ExtractSignificantWords(StripCategoryPrefix(restA));
+        var wordsB = ExtractSignificantWords(StripCategoryPrefix(restB));
 
         if (wordsA.Count == 0 || wordsB.Count == 0) return false;
 
@@ -307,6 +314,16 @@ public class GoogleCalendarService : ICalendarService
     // whether two events are the same — comparing it only inflates the similarity score
     private static readonly HashSet<string> CategoryPrefixes = new(StringComparer.OrdinalIgnoreCase)
         { "Outing", "Activity", "Meeting", "Deadline", "Holiday", "Appointment" };
+
+    // "Aurora: Outing: Zoo" → ("Aurora", "Outing: Zoo"); untagged titles (Valentina's) → (null, title)
+    internal static (string? Child, string Remainder) SplitChildTag(string title)
+    {
+        var tag = $"{Alfred.Functions.Services.AI.AuroraSchoolProfile.Name}:";
+        var trimmed = title.TrimStart();
+        return trimmed.StartsWith(tag, StringComparison.OrdinalIgnoreCase)
+            ? (Alfred.Functions.Services.AI.AuroraSchoolProfile.Name, trimmed[tag.Length..])
+            : (null, title);
+    }
 
     internal static string StripCategoryPrefix(string title)
     {

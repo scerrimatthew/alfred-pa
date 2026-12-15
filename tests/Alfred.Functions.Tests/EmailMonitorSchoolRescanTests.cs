@@ -764,6 +764,26 @@ public class EmailMonitorSchoolRescanTests
     }
 
     [Fact]
+    public void CompletionMessage_NamesBothGirlsLevels()
+    {
+        var message = EmailMonitorFunction.BuildSchoolRescanCompletionMessage(
+            Finished(4), MaltaTz, new DateTime(2026, 12, 14), []);
+
+        Assert.Contains("as Year 2 (Roses class) for Valentina (Aurora's as Kinder 1 (KG1)) and refreshed", message);
+    }
+
+    [Fact]
+    public void CompletionMessage_InTheSummerBreak_NamesBothGirlsComingLevels()
+    {
+        // July 2027: the rescan plans for 2027/28 — Valentina's Year 3, Aurora's KG2
+        var message = EmailMonitorFunction.BuildSchoolRescanCompletionMessage(
+            Finished(4), MaltaTz, new DateTime(2027, 7, 20), []);
+
+        Assert.Contains("as Year 3 for Valentina (Aurora's as Kinder 2 (KG2))", message);
+        Assert.DoesNotContain("Kinder 1", message);
+    }
+
+    [Fact]
     public void CompletionMessage_ListsTheEventsHtmlEncoded()
     {
         var message = EmailMonitorFunction.BuildSchoolRescanCompletionMessage(

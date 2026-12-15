@@ -39,6 +39,70 @@ public class GoogleCalendarServiceLogicTests
         Assert.True(GoogleCalendarService.TitlesAreSimilar("SPORTS DAY", "sports day"));
     }
 
+    // ---- Two children on one calendar ("Aurora: …" vs untagged Valentina) ----
+
+    [Theory]
+    // A public holiday on both school calendars is two entries, one per girl
+    [InlineData("Aurora: Holiday: Carnival", "Holiday: Carnival")]
+    [InlineData("Holiday: Carnival", "Aurora: Holiday: Carnival")]
+    [InlineData("Aurora: Sports Day", "Sports Day")]
+    [InlineData("aurora: Sports Day", "Sports Day")]
+    public void TitlesAreSimilar_DifferentChildren_AreNeverTheSameEvent(string a, string b)
+    {
+        Assert.False(GoogleCalendarService.TitlesAreSimilar(a, b));
+    }
+
+    [Theory]
+    [InlineData("Aurora: Outing: Zoo visit", "Aurora: Zoo visit")]           // category prefix still ignored after the tag
+    [InlineData("Aurora: Sports Day", "aurora: SPORTS DAY")]                 // tag and words case-insensitive
+    [InlineData("  Aurora: Sports Day", "Aurora: Sports Day")]               // stray leading whitespace
+    [InlineData("Aurora: Christmas Concert KG1", "Aurora: Christmas Concert")]
+    public void TitlesAreSimilar_SameChildAurora_StillMatchesRewordedTitles(string a, string b)
+    {
+        Assert.True(GoogleCalendarService.TitlesAreSimilar(a, b));
+    }
+
+    [Theory]
+    [InlineData("Aurora: Deadline: Pay GO invoice €45.20", "Aurora: Deadline: Pay Melita invoice €30.00")]
+    [InlineData("Aurora: Outing: Zoo", "Aurora: Meeting: Parents evening")]
+    public void TitlesAreSimilar_SameChildAurora_StillAppliesTheTwoThirdsRule(string a, string b)
+    {
+        Assert.False(GoogleCalendarService.TitlesAreSimilar(a, b));
+    }
+
+    [Fact]
+    public void TitlesAreSimilar_TagAlone_NeverMatches()
+    {
+        // The child tag is not a word of the title: two bare tags share nothing
+        Assert.False(GoogleCalendarService.TitlesAreSimilar("Aurora:", "Aurora:"));
+    }
+
+    [Theory]
+    [InlineData("Aurora: Outing: Zoo", "Aurora", "Outing: Zoo")]
+    [InlineData("AURORA:Zoo", "Aurora", "Zoo")]
+    [InlineData("  aurora: Zoo", "Aurora", "Zoo")]
+    public void SplitChildTag_AuroraTag_IsSplitOffAndNormalized(string title, string child, string remainder)
+    {
+        var (actualChild, actualRemainder) = GoogleCalendarService.SplitChildTag(title);
+
+        Assert.Equal(child, actualChild);
+        Assert.Equal(remainder, actualRemainder.Trim());
+    }
+
+    [Theory]
+    [InlineData("Outing: Zoo Year 2")]
+    [InlineData("Aurora's birthday")]    // her name, but not the tag
+    [InlineData("Aurora birthday party")]
+    [InlineData("Holiday: Aurora: odd")] // the tag only counts at the start
+    [InlineData("")]
+    public void SplitChildTag_UntaggedTitles_AreValentinasAndUnchanged(string title)
+    {
+        var (child, remainder) = GoogleCalendarService.SplitChildTag(title);
+
+        Assert.Null(child);
+        Assert.Equal(title, remainder);
+    }
+
     [Theory]
     [InlineData("Deadline: Pay GO invoice", " Pay GO invoice")]
     [InlineData("Appointment: Dentist", " Dentist")]

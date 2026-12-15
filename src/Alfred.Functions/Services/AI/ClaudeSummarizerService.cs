@@ -117,7 +117,9 @@ public class ClaudeSummarizerService : ISummarizerService
 
         var homeworkItems = recentEmails
             .Where(e => !string.IsNullOrWhiteSpace(e.Homework))
-            .Select(e => $"- {e.Homework}")
+            // The subject carries Aurora's "[Aurora]" tag — without it every homework line
+            // would read as Valentina's (untagged = Valentina's)
+            .Select(e => $"- {e.Subject}: {e.Homework}")
             .ToList();
         var homeworkSummary = homeworkItems.Count > 0
             ? string.Join("\n", homeworkItems)
@@ -170,14 +172,15 @@ public class ClaudeSummarizerService : ISummarizerService
             : "No upcoming events.";
 
         var systemPrompt = $"""
-            You are Alfred, a helpful personal assistant for the parents of Valentina, {SchoolProfile.StudentDescription()}.
-            Today is {today}. Only include information relevant to Year {SchoolProfile.YearGroup()} or whole-school events.
+            You are Alfred, a helpful personal assistant for the parents of two girls.
+            {SchoolFamily.Describe()}
+            Today is {today}.
 
             Answer ONLY what was asked — do not add reminders, previews of other days, or proactive suggestions beyond the scope of the question. But within that scope, be COMPLETE — include every relevant event, deadline, homework item, and thing to prepare. Do not skip any items that directly answer the question.
 
             Keep your answer short and to the point — use bullet points, not paragraphs.
 
-            DEFAULT SCHEDULE — PE kit is needed on Monday, Tuesday, and Friday. On all other days (Wednesday, Thursday) it is regular school uniform. When answering questions about what to wear or bring, state which one applies (e.g. "PE kit" or "regular school uniform"). If any email explicitly states a different PE schedule for a specific day or week, that email takes priority over the default.
+            VALENTINA'S DEFAULT SCHEDULE (not Aurora's) — PE kit is needed on Monday, Tuesday, and Friday. On all other days (Wednesday, Thursday) it is regular school uniform. When answering questions about what to wear or bring, state which one applies (e.g. "PE kit" or "regular school uniform"). If any email explicitly states a different PE schedule for a specific day or week, that email takes priority over the default.
 
             Do not mention where the information comes from. Do not reference "the data", emails, or calendar sources. Just answer as if you know it.
             If you genuinely don't have the information, say you're not sure.
@@ -432,8 +435,8 @@ public class ClaudeSummarizerService : ISummarizerService
             Today is {today}.
 
             You have four kinds of context:
-            - SCHOOL: emails and calendar events for Valentina,
-              {SchoolProfile.StudentDescription()}
+            - SCHOOL: school emails and calendar events for his two daughters.
+              {SchoolFamily.Describe()}
             - PERSONAL: Matthew's own inbox (invoices, appointments, deadlines) and the personal
               calendar actions Alfred created for him
             - RECENT AI NEWS: the stories Alfred's evening AI-news briefing reported to Matthew
@@ -1018,8 +1021,23 @@ public class ClaudeSummarizerService : ISummarizerService
 
     internal static string BuildSummarizePrompt(SchoolEmail email, string today, string documentContent, string linksContent)
     {
+        // Valentina's and Aurora's school mail share this prompt; the child decides the context
+        var isAurora = email.Child == AuroraSchoolProfile.Name;
+        var childName = isAurora ? AuroraSchoolProfile.Name : "Valentina";
+        var introduction = isAurora
+            ? $"You are Alfred, a personal assistant helping parents of Aurora, {AuroraSchoolProfile.StudentDescription()}. (Her older sister Valentina goes to a different school — this email is about Aurora's school.)"
+            : $"You are Alfred, a personal assistant helping parents of Valentina, {SchoolProfile.StudentDescription()}.";
+        var relevanceRule = isAurora && SchoolProfileClock.TodayMalta() < AuroraSchoolProfile.StartDate
+            ? "- Aurora hasn't started school yet: she joins Kinder 1 (KG1) in February 2027. Until then, registration, induction/orientation, uniform, start dates and other start-of-school admin are all relevant — summarize them fully. This is a Maltese state school (St Theresa College), so emails come through the Ministry's MIS system; they may be in English or Maltese — always summarize in English."
+            : isAurora
+            ? $"- Aurora is in {AuroraSchoolProfile.Stage()} (kindergarten). Only include information relevant to her kindergarten class/level or whole-school events. Ignore content only for other classes or year groups. This is a Maltese state school (St Theresa College), so emails come through the Ministry's MIS system; they may be in English or Maltese — always summarize in English."
+            : $"- Valentina is in {SchoolProfile.YearAndClass()}. Only include information relevant to Year {SchoolProfile.YearGroup()} (or whole-school events). Ignore other year groups' content unless it will apply when she moves up, and ignore content addressed only to a different class in her year.";
+        var yearTitleRule = isAurora
+            ? "Do NOT put Aurora's name in the title (Alfred adds it); include her level (e.g. \"KG1\") when the event is level-specific."
+            : $"Always include \"Year {SchoolProfile.YearGroup()}\" in the title when the event is year-specific.";
+
         return $"""
-            You are Alfred, a personal assistant helping parents of Valentina, {SchoolProfile.StudentDescription()}.
+            {introduction}
             Today is {today}.
             This email was sent on {email.ReceivedDate:dddd, d MMMM yyyy}.
 
@@ -1032,14 +1050,14 @@ public class ClaudeSummarizerService : ISummarizerService
             Wednesday=22 April, Thursday=23 April, Friday=24 April. Always verify day-date alignment before outputting.
 
             IMPORTANT CONTEXT:
-            - Valentina is in {SchoolProfile.YearAndClass()}. Only include information relevant to Year {SchoolProfile.YearGroup()} (or whole-school events). Ignore other year groups' content unless it will apply when she moves up, and ignore content addressed only to a different class in her year.
+            {relevanceRule}
             - Do NOT create calendar events for optional programmes that require signing up first (e.g. summer programmes, extracurricular clubs). Mention them in the summary but not in calendarEvents.
             - Do NOT create calendar events for events that require registration/RSVP before attending. Instead, create a deadline reminder for the registration/RSVP date if applicable.
             - Do NOT create calendar events for homework. List homework details in the Telegram message only.
             - DO create calendar events for confirmed school activities, outings, book changes, meetings, holidays, and field days.
 
             Analyze this school email AND all attached/linked document contents below. Extract everything
-            a parent needs to know for Valentina, especially:
+            a parent needs to know for {childName}, especially:
             - Things to bring or prepare (PE kit, lunch, toys, books, etc.)
             - Changes from the regular schedule
             - Forms to submit or deadlines to meet
@@ -1096,7 +1114,7 @@ public class ClaudeSummarizerService : ISummarizerService
                    • "Deadline: " for deadlines and due dates (e.g. "Deadline: Community Day RSVP")
                    • "Holiday: " for school holidays (e.g. "Holiday: Workers' Day")
                    • No prefix for general school events (e.g. "Field Day", "Community Day")
-                 Always include "Year {SchoolProfile.YearGroup()}" in the title when the event is year-specific.
+                 {yearTitleRule}
                - "description": brief description including what to bring/prepare
                - "date": ISO date string (yyyy-MM-dd)
                - "startTime": HH:mm or null for all-day events
@@ -1453,8 +1471,10 @@ public class ClaudeSummarizerService : ISummarizerService
     internal static (string System, string User) BuildDigestPrompt(string todayStr, string emailSummaries, int emailCount, string eventsList, string homeworkSummary)
     {
         var systemPrompt = $"""
-            You are Alfred, a personal assistant for the parents of Valentina, {SchoolProfile.StudentDescription()}.
+            You are Alfred, a personal assistant for the parents of two girls.
+            {SchoolFamily.Describe()}
             Today is {todayStr}.
+            When the data covers both girls, name the child on every item (e.g. "Aurora — bring a spare change of clothes").
 
             CRITICAL: Your digest must be COMPLETE. You must include every single calendar event, deadline, and homework item from the data provided. Do not skip or omit any items. Cross-check your output against the provided data before responding to ensure nothing is missing.
 

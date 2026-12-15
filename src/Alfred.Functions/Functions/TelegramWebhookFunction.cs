@@ -664,7 +664,8 @@ public class TelegramWebhookFunction
         var nowUtc = DateTimeOffset.UtcNow;
         var todayMalta = TimeZoneInfo.ConvertTime(nowUtc, maltaTz).Date;
         var startOfToday = new DateTimeOffset(todayMalta, maltaTz.GetUtcOffset(todayMalta));
-        var yearLabel = SchoolProfile.YearAndClass(SchoolProfile.PlanningDate(todayMalta));
+        var yearLabel = $"{SchoolProfile.YearAndClass(SchoolProfile.PlanningDate(todayMalta))} (Valentina) "
+            + $"and {AuroraSchoolProfile.Stage(SchoolProfile.PlanningDate(todayMalta))} (Aurora)";
         var schoolYearStart = SchoolProfile.SchoolYearStart(todayMalta);
 
         // Alfred's events are exactly the ones its mapping table points at

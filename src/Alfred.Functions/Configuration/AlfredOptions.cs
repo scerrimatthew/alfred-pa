@@ -7,6 +7,9 @@ public class AlfredOptions
     public const string SectionName = "Alfred";
 
     public string SchoolEmailSender { get; set; } = "noreply@myschoolmanagement.com";
+    // Aurora's school (state kindergarten) emails come from the Ministry's MIS. Empty = not monitored.
+    // Its emails go through the same school pipeline, tagged as Aurora's.
+    public string AuroraSchoolEmailSender { get; set; } = "mis.noreply@gov.mt";
     public string SharedCalendarId { get; set; } = string.Empty;
     public string TelegramChatId { get; set; } = string.Empty;
     public bool SendEmptyDigest { get; set; } = false;
@@ -50,6 +53,38 @@ public class AlfredOptions
     public bool EtfReportEnabled { get; set; } = false;
     public string EtfTickers { get; set; } = string.Empty;
     public int EtfMaxHoldings { get; set; } = 8;
+
+    // Every sender whose mail is school mail (Valentina's school first)
+    public List<string> SchoolEmailSenders =>
+        new[] { SchoolEmailSender, AuroraSchoolEmailSender }
+            .Where(s => !string.IsNullOrWhiteSpace(s))
+            .Select(s => s.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+    // Gmail search term matching any school sender: "from:a", or "{from:a from:b}" (Gmail's OR group)
+    public string SchoolSenderQuery
+    {
+        get
+        {
+            var senders = SchoolEmailSenders;
+            return senders.Count == 1
+                ? $"from:{senders[0]}"
+                : "{" + string.Join(" ", senders.Select(s => $"from:{s}")) + "}";
+        }
+    }
+
+    // Gmail search terms excluding every school sender (for the personal inbox queries)
+    public string SchoolSenderExclusion => string.Join(" ", SchoolEmailSenders.Select(s => $"-from:{s}"));
+
+    // Which child a school email is about: "Aurora" for her school's sender, null for Valentina's
+    public string? ChildForSender(string? senderEmail) =>
+        !string.IsNullOrWhiteSpace(AuroraSchoolEmailSender)
+        && !string.IsNullOrWhiteSpace(senderEmail)
+        && string.Equals(senderEmail.Trim(), AuroraSchoolEmailSender.Trim(), StringComparison.OrdinalIgnoreCase)
+        && !string.Equals(AuroraSchoolEmailSender.Trim(), SchoolEmailSender.Trim(), StringComparison.OrdinalIgnoreCase)
+            ? Services.AI.AuroraSchoolProfile.Name
+            : null;
 
     public bool IsInSummerBreak(DateTime maltaDate)
     {

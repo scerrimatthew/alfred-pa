@@ -62,9 +62,11 @@ public class EmailMonitorFunction
             {
                 try
                 {
+                    TagChild(email, _options);
                     _logger.LogInformation("Processing email: {Subject}", email.Subject);
 
                     var digest = await _summarizer.SummarizeEmailAsync(email);
+                    TagEventTitles(digest.CalendarEvents, email.Child);
 
                     await _calendarService.ProcessEventsAsync(digest.CalendarEvents, email.MessageId);
 
@@ -106,6 +108,34 @@ public class EmailMonitorFunction
 
         // After fresh mail, so a rescan never delays a new email's alert
         await ProcessSchoolRescanBatchAsync(runClock);
+    }
+
+    // Valentina's and Aurora's school mail share this pipeline. An email from Aurora's
+    // school is marked as hers and its subject tagged "[Aurora] …" — the tag flows into the
+    // alert, the stored summary, the digest and chat context, so every reader can tell the
+    // two girls apart. Valentina's mail stays untagged (as it always was).
+    internal static void TagChild(SchoolEmail email, AlfredOptions options)
+    {
+        email.Child = options.ChildForSender(email.SenderEmail);
+        if (email.Child is { } child && !email.Subject.StartsWith($"[{child}]", StringComparison.OrdinalIgnoreCase))
+        {
+            email.Subject = $"[{child}] {email.Subject}";
+        }
+    }
+
+    // Aurora's calendar events are titled "Aurora: …" so the shared school calendar shows
+    // whose they are; Valentina's titles stay untagged so updates to her existing events
+    // (matched by a hash of the title) keep working
+    internal static void TagEventTitles(List<CalendarEventInfo> events, string? child)
+    {
+        if (child is null) return;
+        foreach (var calendarEvent in events)
+        {
+            if (!calendarEvent.Title.StartsWith($"{child}:", StringComparison.OrdinalIgnoreCase))
+            {
+                calendarEvent.Title = $"{child}: {calendarEvent.Title}";
+            }
+        }
     }
 
     // Each batch re-summarizes a few emails (PDFs and linked docs included)
@@ -164,9 +194,11 @@ public class EmailMonitorFunction
 
                 try
                 {
+                    TagChild(email, _options);
                     _logger.LogInformation("School rescan: {Subject} ({Date})", email.Subject, email.ReceivedDate);
 
                     var digest = await _summarizer.SummarizeEmailAsync(email);
+                    TagEventTitles(digest.CalendarEvents, email.Child);
 
                     // Past events stay as they are — only what's still ahead is worth adding
                     var upcoming = digest.CalendarEvents.Where(e => e.Date.Date >= todayMalta).ToList();
@@ -264,7 +296,8 @@ public class EmailMonitorFunction
         var message = new System.Text.StringBuilder(
             $"🏫 School calendar rebuilt — I re-read <b>{rescan.ProcessedCount}</b> school emails since "
             + $"{TimeZoneInfo.ConvertTime(rescan.WindowStart, maltaTz):d MMM yyyy} as "
-            + $"{SchoolProfile.YearAndClass(SchoolProfile.PlanningDate(todayMalta))} and refreshed the summaries I answer questions from.\n\n");
+            + $"{SchoolProfile.YearAndClass(SchoolProfile.PlanningDate(todayMalta))} for Valentina "
+            + $"(Aurora's as {AuroraSchoolProfile.Stage(SchoolProfile.PlanningDate(todayMalta))}) and refreshed the summaries I answer questions from.\n\n");
 
         var failed = (rescan.FailedEmails ?? "").Split('\n', StringSplitOptions.RemoveEmptyEntries);
         if (failed.Length > 0)
