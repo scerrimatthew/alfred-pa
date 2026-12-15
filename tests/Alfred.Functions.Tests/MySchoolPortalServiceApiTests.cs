@@ -676,7 +676,7 @@ public class MySchoolPortalServiceApiTests
         var documents = await CreateService(logger: logger).FetchPdfAttachmentsAsync(new PortalEntryContent("body",
         [
             new PortalLink("Class photo", $"https://bucket.example.test/u/1/Photo.JPG?X-Amz-Signature={SignedToken}&X-Amz-Credential={SignedToken}"),
-            new PortalLink("Worksheet", $"https://docs.example.test/files/sheet.docx?token={SignedToken}"),
+            new PortalLink("Marks", $"https://docs.example.test/files/Marks.XLSX?token={SignedToken}"),
         ]));
 
         Assert.Empty(documents);
@@ -688,9 +688,9 @@ public class MySchoolPortalServiceApiTests
         Assert.Equal(".jpg", photo.State["Type"]);
         Assert.Equal("MySchool: not reading attachment Class photo (bucket.example.test, type .jpg)", photo.Message);
 
-        var sheet = logger.Single("MySchool: not reading attachment Worksheet");
+        var sheet = logger.Single("MySchool: not reading attachment Marks");
         Assert.Equal("docs.example.test", sheet.State["Host"]);
-        Assert.Equal(".docx", sheet.State["Type"]);
+        Assert.Equal(".xlsx", sheet.State["Type"]);
 
         // The signed S3 token must not leak through the rendered message or any structured property
         Assert.All(logger.Entries, e =>
@@ -761,6 +761,7 @@ public class MySchoolPortalServiceApiTests
         var entry = logger.Single("MySchool: PDF Scanned sheet has no extractable text");
         Assert.Equal(LogLevel.Information, entry.Level);
         Assert.Equal(5, entry.State["Bytes"]);
+        Assert.Equal("PDF", entry.State["Kind"]);
         Assert.Equal("MySchool: PDF Scanned sheet has no extractable text (5 bytes)", entry.Message);
     }
 
@@ -820,6 +821,181 @@ public class MySchoolPortalServiceApiTests
         ]), new CancellationTokenSource().Token);
 
         Assert.Equal(["Fast"], documents.Select(d => d.Title));
+    }
+
+    // ---------- office-document attachments ----------
+
+    private static readonly byte[] LiteracyOdt = OfficeDocs.Odt(
+        "<text:h>Literacy Purple</text:h><text:p>Read pages<text:s text:c=\"2\"/>10-12</text:p>");
+
+    [Fact]
+    public async Task FetchPdfAttachments_OdtLink_IsDownloadedAndItsTextExtracted()
+    {
+        var logger = new CapturingLogger();
+        _http.RouteResponder("GET /files/Literacy.ODT", _ => Pdf(LiteracyOdt));
+        const string url = "https://bucket.example.test/files/Literacy.ODT?X-Amz-Signature=abc";
+
+        var documents = await CreateService(logger: logger).FetchPdfAttachmentsAsync(new PortalEntryContent("body",
+            [new PortalLink("Literacy Purple 14/12", url)]));
+
+        var doc = Assert.Single(documents);
+        Assert.Equal("Literacy Purple 14/12", doc.Title);
+        Assert.Equal(url, doc.Url);
+        Assert.Equal(LinkedDocumentSource.BodyLink, doc.Source);
+        Assert.Equal("Literacy Purple\nRead pages  10-12", doc.ExtractedText);
+        // Office files never go through the PDF extractor, and aren't logged as unread
+        _pdf.DidNotReceiveWithAnyArgs().ExtractText(default!, default!);
+        Assert.DoesNotContain(logger.Entries, e => e.Message.StartsWith("MySchool: not reading attachment", StringComparison.Ordinal));
+        Assert.DoesNotContain(logger.Entries, e => e.Message.Contains("no extractable text", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(".docx")]
+    [InlineData(".pptx")]
+    [InlineData(".odp")]
+    public async Task FetchPdfAttachments_OtherOfficeTypes_AreDownloadedAndExtractedByExtension(string extension)
+    {
+        var bytes = extension switch
+        {
+            ".docx" => OfficeDocs.Docx("<w:p><w:r><w:t>Worksheet text</w:t></w:r></w:p>"),
+            ".pptx" => OfficeDocs.Zip(("ppt/slides/slide1.xml", OfficeDocs.Slide("<a:p><a:r><a:t>Worksheet text</a:t></a:r></a:p>"))),
+            _ => OfficeDocs.Odp("<draw:page><draw:frame><draw:text-box><text:p>Worksheet text</text:p></draw:text-box></draw:frame></draw:page>"),
+        };
+        _http.RouteResponder("GET /files/sheet", _ => Pdf(bytes));
+
+        var documents = await CreateService().FetchPdfAttachmentsAsync(new PortalEntryContent("body",
+            [new PortalLink("Worksheet", $"https://bucket.example.test/files/sheet{extension}?token=t")]));
+
+        Assert.Equal("Worksheet text", Assert.Single(documents).ExtractedText);
+    }
+
+    [Fact]
+    public async Task FetchPdfAttachments_MixedPdfOdtAndJpg_ReadsTheDocumentsAndLogsTheImage()
+    {
+        var logger = new CapturingLogger();
+        var pdfBytes = new byte[] { 1, 2, 3 };
+        _http.RouteResponder("GET /files/plan.pdf", _ => Pdf(pdfBytes));
+        _http.RouteResponder("GET /files/literacy.odt", _ => Pdf(LiteracyOdt));
+        _pdf.ExtractText(Arg.Any<byte[]>(), "Weekly plan").Returns("plan text");
+
+        var documents = await CreateService(logger: logger).FetchPdfAttachmentsAsync(new PortalEntryContent("body",
+        [
+            new PortalLink("Weekly plan", "https://bucket.example.test/files/plan.pdf"),
+            new PortalLink("Literacy", "https://bucket.example.test/files/literacy.odt"),
+            new PortalLink("Class photo", "https://bucket.example.test/files/photo.jpg"),
+        ]));
+
+        Assert.Equal(["Weekly plan", "Literacy"], documents.Select(d => d.Title));
+        Assert.Equal(["plan text", "Literacy Purple\nRead pages  10-12"], documents.Select(d => d.ExtractedText));
+        _pdf.Received(1).ExtractText(Arg.Is<byte[]>(b => b.SequenceEqual(pdfBytes)), "Weekly plan");
+        _pdf.DidNotReceive().ExtractText(Arg.Any<byte[]>(), "Literacy");
+        Assert.Equal(2, _http.Requests.Count);
+        Assert.DoesNotContain(_http.Requests, r => r.Path.EndsWith("photo.jpg"));
+        var photo = logger.Single("MySchool: not reading attachment Class photo");
+        Assert.Equal(".jpg", photo.State["Type"]);
+        Assert.DoesNotContain(logger.Entries, e => e.Message.StartsWith("MySchool: not reading attachment Literacy", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task FetchPdfAttachments_ThreeDocumentCap_CountsOfficeFilesAlongsidePdfs()
+    {
+        _http.RouteResponder("GET /files/a.pdf", _ => Pdf([1]));
+        _http.RouteResponder("GET /files/", _ => Pdf(LiteracyOdt));
+        _pdf.ExtractText(Arg.Any<byte[]>(), Arg.Any<string>()).Returns("pdf text");
+        var links = new List<PortalLink>
+        {
+            new("Odt 1", "https://bucket.example.test/files/one.odt"),
+            new("Pdf A", "https://bucket.example.test/files/a.pdf"),
+            new("Odt 2", "https://bucket.example.test/files/two.odt"),
+            new("Odt 3", "https://bucket.example.test/files/three.odt"),
+        };
+
+        var documents = await CreateService().FetchPdfAttachmentsAsync(new PortalEntryContent("body", links));
+
+        Assert.Equal(["Odt 1", "Pdf A", "Odt 2"], documents.Select(d => d.Title));
+        Assert.DoesNotContain(_http.Requests, r => r.Path.EndsWith("three.odt"));
+    }
+
+    [Fact]
+    public async Task FetchPdfAttachments_FiveAttemptCap_CountsOfficeFilesToo()
+    {
+        // Five broken office links exhaust the tries — a sixth, good PDF is never fetched
+        _http.RouteResponder("GET /files/broken", _ => Html("gone", HttpStatusCode.NotFound));
+        _http.RouteResponder("GET /files/good.pdf", _ => Pdf([1]));
+        var links = Enumerable.Range(1, 5)
+            .Select(i => new PortalLink($"Broken {i}", $"https://bucket.example.test/files/broken{i}{(i % 2 == 0 ? ".docx" : ".odt")}"))
+            .Append(new PortalLink("Good", "https://bucket.example.test/files/good.pdf"))
+            .ToList();
+
+        var documents = await CreateService().FetchPdfAttachmentsAsync(new PortalEntryContent("body", links));
+
+        Assert.Empty(documents);
+        Assert.Equal(5, _http.Requests.Count);
+        Assert.DoesNotContain(_http.Requests, r => r.Path.EndsWith("good.pdf"));
+    }
+
+    [Fact]
+    public async Task FetchPdfAttachments_OversizedOfficeFile_IsSkippedAndLoggedAsAttachment()
+    {
+        var logger = new CapturingLogger();
+        _http.RouteResponder("GET /files/huge.odt", _ => Pdf(LiteracyOdt, declaredLength: 11L * 1024 * 1024));
+
+        var documents = await CreateService(logger: logger).FetchPdfAttachmentsAsync(new PortalEntryContent("body",
+            [new PortalLink("Huge notes", "https://bucket.example.test/files/huge.odt")]));
+
+        Assert.Empty(documents);
+        Assert.Equal("MySchool: skipping oversized attachment Huge notes", logger.Single("MySchool: skipping oversized").Message);
+    }
+
+    [Fact]
+    public async Task FetchPdfAttachments_FailedOfficeDownload_IsSwallowedAndLoggedAsAttachment()
+    {
+        var logger = new CapturingLogger();
+        _http.RouteResponder("GET /files/missing.docx", _ => Html("gone", HttpStatusCode.NotFound));
+        _http.RouteResponder("GET /files/ok.odt", _ => Pdf(LiteracyOdt));
+
+        var documents = await CreateService(logger: logger).FetchPdfAttachmentsAsync(new PortalEntryContent("body",
+        [
+            new PortalLink("Missing", "https://bucket.example.test/files/missing.docx"),
+            new PortalLink("Ok", "https://bucket.example.test/files/ok.odt"),
+        ]));
+
+        Assert.Equal(["Ok"], documents.Select(d => d.Title));
+        var failure = logger.Single("MySchool: couldn't read attachment Missing");
+        Assert.Equal(LogLevel.Warning, failure.Level);
+    }
+
+    [Fact]
+    public async Task FetchPdfAttachments_OdtWithNoText_IsReturnedAndLoggedAsDocument()
+    {
+        var logger = new CapturingLogger();
+        var bytes = OfficeDocs.Odt("<text:p/><text:p>  </text:p>");
+        _http.RouteResponder("GET /files/blank.odt", _ => Pdf(bytes));
+
+        var documents = await CreateService(logger: logger).FetchPdfAttachmentsAsync(new PortalEntryContent("body",
+            [new PortalLink("Blank notes", "https://bucket.example.test/files/blank.odt")]));
+
+        var doc = Assert.Single(documents);
+        Assert.Equal(string.Empty, doc.ExtractedText);
+        var entry = logger.Single("MySchool: document Blank notes has no extractable text");
+        Assert.Equal(LogLevel.Information, entry.Level);
+        Assert.Equal("document", entry.State["Kind"]);
+        Assert.Equal(bytes.Length, entry.State["Bytes"]);
+        Assert.Equal($"MySchool: document Blank notes has no extractable text ({bytes.Length} bytes)", entry.Message);
+        _pdf.DidNotReceiveWithAnyArgs().ExtractText(default!, default!);
+    }
+
+    [Fact]
+    public async Task FetchPdfAttachments_CorruptOdt_IsReturnedEmptyAndLoggedAsDocument()
+    {
+        var logger = new CapturingLogger();
+        _http.RouteResponder("GET /files/broken.odt", _ => Pdf(Encoding.ASCII.GetBytes("not a zip")));
+
+        var documents = await CreateService(logger: logger).FetchPdfAttachmentsAsync(new PortalEntryContent("body",
+            [new PortalLink("Broken notes", "https://bucket.example.test/files/broken.odt")]));
+
+        Assert.Equal(string.Empty, Assert.Single(documents).ExtractedText);
+        Assert.Equal("document", logger.Single("MySchool: document Broken notes has no extractable text").State["Kind"]);
     }
 
     [Fact]

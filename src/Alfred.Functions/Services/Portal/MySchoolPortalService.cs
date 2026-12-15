@@ -139,9 +139,10 @@ public partial class MySchoolPortalService : IMySchoolPortalService
     {
         var documents = new List<LinkedDocument>();
 
-        // Only PDFs are read; record what else an entry links to (host + file type only — the
-        // query string carries signed S3 tokens) so unread attachment kinds show up in the logs
-        foreach (var link in content.Links.Where(l => !IsPdf(l.Url)))
+        // PDFs and office documents (.odt — the daily Literacy notes — .odp, .docx, .pptx) are
+        // read; record what else an entry links to (host + file type only — the query string
+        // carries signed S3 tokens) so unread attachment kinds show up in the logs
+        foreach (var link in content.Links.Where(l => !IsReadable(l.Url)))
         {
             var (host, type) = Uri.TryCreate(link.Url, UriKind.Absolute, out var uri)
                 ? (uri.Host, Path.GetExtension(uri.AbsolutePath) is { Length: > 0 } ext ? ext.ToLowerInvariant() : "(none)")
@@ -149,7 +150,7 @@ public partial class MySchoolPortalService : IMySchoolPortalService
             _logger.LogInformation("MySchool: not reading attachment {Title} ({Host}, type {Type})", link.Text, host, type);
         }
 
-        foreach (var link in content.Links.Where(l => IsPdf(l.Url)).Take(MaxPdfAttempts))
+        foreach (var link in content.Links.Where(l => IsReadable(l.Url)).Take(MaxPdfAttempts))
         {
             // The cap counts PDFs actually read, so a broken link doesn't use up a slot
             if (documents.Count >= MaxPdfAttachments) break;
@@ -160,7 +161,7 @@ public partial class MySchoolPortalService : IMySchoolPortalService
                 response.EnsureSuccessStatusCode();
                 if (response.Content.Headers.ContentLength > MaxPdfBytes)
                 {
-                    _logger.LogInformation("MySchool: skipping oversized PDF {Title}", link.Text);
+                    _logger.LogInformation("MySchool: skipping oversized attachment {Title}", link.Text);
                     continue;
                 }
 
@@ -176,16 +177,21 @@ public partial class MySchoolPortalService : IMySchoolPortalService
                 }
                 if (buffer.Length > MaxPdfBytes)
                 {
-                    _logger.LogInformation("MySchool: skipping oversized PDF {Title}", link.Text);
+                    _logger.LogInformation("MySchool: skipping oversized attachment {Title}", link.Text);
                     continue;
                 }
 
                 var bytes = buffer.ToArray();
-                var text = _pdfExtractor.ExtractText(bytes, link.Text);
+                var isPdf = IsPdf(link.Url);
+                var text = isPdf
+                    ? _pdfExtractor.ExtractText(bytes, link.Text)
+                    : OfficeDocumentTextExtractor.ExtractText(bytes, FileExtension(link.Url));
                 if (string.IsNullOrWhiteSpace(text))
                 {
-                    // Likely a scanned page: no text layer for the summarizer to read
-                    _logger.LogInformation("MySchool: PDF {Title} has no extractable text ({Bytes} bytes)", link.Text, bytes.Length);
+                    // A PDF without a text layer is likely a scanned page; an office file that
+                    // yields nothing is damaged or image-only
+                    _logger.LogInformation("MySchool: {Kind} {Title} has no extractable text ({Bytes} bytes)",
+                        isPdf ? "PDF" : "document", link.Text, bytes.Length);
                 }
                 documents.Add(new LinkedDocument
                 {
@@ -198,7 +204,7 @@ public partial class MySchoolPortalService : IMySchoolPortalService
             catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
             {
                 // An unreadable attachment shouldn't lose the entry itself
-                _logger.LogWarning(ex, "MySchool: couldn't read PDF attachment {Title}", link.Text);
+                _logger.LogWarning(ex, "MySchool: couldn't read attachment {Title}", link.Text);
             }
         }
         return documents;
@@ -354,6 +360,12 @@ public partial class MySchoolPortalService : IMySchoolPortalService
 
     private static string ResolveUrl(string href, string baseUrl) =>
         Uri.TryCreate(new Uri(baseUrl + "/"), href, out var uri) ? uri.ToString() : href;
+
+    private static bool IsReadable(string url) =>
+        IsPdf(url) || OfficeDocumentTextExtractor.IsSupported(FileExtension(url));
+
+    private static string FileExtension(string url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var uri) ? Path.GetExtension(uri.AbsolutePath) : string.Empty;
 
     private static bool IsPdf(string url) =>
         Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.AbsolutePath.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase);
