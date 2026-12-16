@@ -270,4 +270,184 @@ public class MySchoolPortalParsingTests
     {
         Assert.Null(MySchoolPortalService.ParseTitleDate(title));
     }
+
+    // ---------- spelled-out title dates ----------
+
+    // Tuesday 15 December 2026, the reference "today" in Malta
+    private static readonly DateTime Reference = new(2026, 12, 15);
+
+    [Theory]
+    [InlineData("Friday 13th November", 2026, 11, 13)]
+    [InlineData("Tuesday 15th December 2026", 2026, 12, 15)]
+    [InlineData("Literacy Purple - Monday 14th December", 2026, 12, 14)]
+    [InlineData("2 Oct 2026", 2026, 10, 2)] // with a year, neither ordinal nor weekday is needed
+    [InlineData("Friday 13 November", 2026, 11, 13)] // a weekday alone is enough
+    [InlineData("Fri 13 Nov", 2026, 11, 13)]
+    [InlineData("Thurs, 17 December", 2026, 12, 17)]
+    [InlineData("Tues 1 Dec", 2026, 12, 1)]
+    [InlineData("Saturday 2 January", 2027, 1, 2)]
+    [InlineData("22nd Sept", 2026, 9, 22)]
+    [InlineData("3rd Sep 2027", 2027, 9, 3)]
+    [InlineData("1st of March", 2027, 3, 1)] // closer in the new year than last March
+    [InlineData("Monday 4th January", 2027, 1, 4)] // December reference: January is next year's
+    [InlineData("13 November, 2025", 2025, 11, 13)] // an explicit year wins over closeness
+    [InlineData("Thursday 31st December", 2026, 12, 31)]
+    [InlineData("FRIDAY 13TH NOVEMBER", 2026, 11, 13)]
+    [InlineData("friday 13th nov", 2026, 11, 13)]
+    [InlineData("Wednesday 17th November", 2026, 11, 17)] // wrong weekday (it's a Tuesday) is ignored
+    [InlineData("29th February 2028", 2028, 2, 29)]
+    public void ParseTitleDate_ReadsSpelledOutDates(string title, int year, int month, int day)
+    {
+        Assert.Equal(new DateTime(year, month, day), MySchoolPortalService.ParseTitleDate(title, Reference));
+    }
+
+    [Theory]
+    [InlineData("14/12/2026 Friday 13th November")]
+    [InlineData("Friday 13th November 14/12/2026")]
+    public void ParseTitleDate_NumericDateTakesPrecedenceOverASpelledOutOne(string title)
+    {
+        Assert.Equal(new DateTime(2026, 12, 14), MySchoolPortalService.ParseTitleDate(title, Reference));
+    }
+
+    [Theory]
+    [InlineData("31st November")]
+    [InlineData("0 December")]
+    [InlineData("32nd December")]
+    [InlineData("29th February 2027")] // not a leap year
+    [InlineData("29th February")] // 2025, 2026, 2027: no leap year within a year of the reference
+    public void ParseTitleDate_InvalidSpelledOutDay_ReturnsNull(string title)
+    {
+        Assert.Null(MySchoolPortalService.ParseTitleDate(title, Reference));
+    }
+
+    [Theory]
+    [InlineData(2027, 12, 15, 2028)] // next year is the leap year
+    [InlineData(2028, 6, 1, 2028)]
+    [InlineData(2029, 1, 10, 2028)] // last year was
+    public void ParseTitleDate_YearlessLeapDay_TakesTheLeapYearWithinAYear(int refYear, int refMonth, int refDay, int expectedYear)
+    {
+        Assert.Equal(new DateTime(expectedYear, 2, 29),
+            MySchoolPortalService.ParseTitleDate("Tuesday 29th February", new DateTime(refYear, refMonth, refDay)));
+    }
+
+    [Theory]
+    [InlineData(2026, 12, 15, 2027)] // in December, "1st January" is a fortnight ahead
+    [InlineData(2027, 1, 3, 2027)] // just after New Year it's two days ago
+    [InlineData(2026, 3, 1, 2026)]
+    public void ParseTitleDate_YearlessDate_TakesTheLatestPlausibleYear(int refYear, int refMonth, int refDay, int expectedYear)
+    {
+        Assert.Equal(new DateTime(expectedYear, 1, 1),
+            MySchoolPortalService.ParseTitleDate("Friday 1st January", new DateTime(refYear, refMonth, refDay)));
+    }
+
+    [Fact]
+    public void ParseTitleDate_ReferenceTimeOfDayIsIgnored()
+    {
+        Assert.Equal(new DateTime(2027, 1, 4), MySchoolPortalService.ParseTitleDate("Monday 4th January", new DateTime(2026, 12, 15, 23, 59, 0)));
+    }
+
+    [Theory]
+    [InlineData("Sound 2.5 short oo")]
+    [InlineData("Set 2 sounds")]
+    [InlineData("Year 2 Roses")]
+    [InlineData("Sett 6.2")]
+    [InlineData("Revision 3")]
+    [InlineData("2 decorations")]
+    [InlineData("Page 12 Augustine")]
+    [InlineData("3 junes")]
+    [InlineData("Year 2 Roses June trip")]
+    [InlineData("145 November")] // the day can't be carved out of a longer number
+    [InlineData("2 Oct")] // yearless, with neither ordinal nor weekday
+    [InlineData("2 may bring")]
+    [InlineData("Group 3 Jan's table")]
+    [InlineData("Set 1 March of the toys")]
+    [InlineData("Unit 4 Dec")]
+    [InlineData("Chapter 10 of December's book")]
+    [InlineData("Sunny 13 November")] // "Sun" only counts as a whole word
+    public void ParseTitleDate_NumbersNextToWordsAreNotSpelledOutDates(string title)
+    {
+        Assert.Null(MySchoolPortalService.ParseTitleDate(title, Reference));
+    }
+
+    // ---------- View button label inside titles ----------
+
+    [Theory]
+    [InlineData("Revision 1 View Sound 2.1 ay", "Revision 1")]
+    [InlineData("Monday 19th October View Revision 1 - wordwall", "Monday 19th October")]
+    [InlineData("A View B View C", "A")] // cut at the first one
+    public void ParseEntries_CutsTheTitleAtAStandaloneViewLabel(string title, string expected)
+    {
+        var entry = Assert.Single(MySchoolPortalService.ParseEntries(Row(31, title), Diary));
+
+        Assert.Equal(expected, entry.Title);
+    }
+
+    [Theory]
+    [InlineData("Review of sounds")]
+    [InlineData("Overview of the week")]
+    [InlineData("Viewing the moon tonight")]
+    [InlineData("Things to view at home")] // lowercase isn't the button label
+    [InlineData("View from the window")] // leading: nothing before it to keep
+    public void ParseEntries_DoesNotCutAtViewInsideWordsLowercaseOrAtTheStart(string title)
+    {
+        var entry = Assert.Single(MySchoolPortalService.ParseEntries(Row(32, title), Diary));
+
+        Assert.Equal(title, entry.Title);
+    }
+
+    [Fact]
+    public void ParseEntries_ViewCutKeepsEachRowsOwnIdAndCondition()
+    {
+        var entries = MySchoolPortalService.ParseEntries(
+            Row(41, "Revision 1 View Sound 2.1 ay") + Row(42, "Sound 2.1 ay", condition: 3), Diary);
+
+        Assert.Equal(
+            [new PortalEntry("41", Diary, "Revision 1", "8"), new PortalEntry("42", Diary, "Sound 2.1 ay", "3")],
+            entries);
+    }
+
+    // ---------- yearless year choice ----------
+
+    [Theory]
+    [InlineData("Friday 18th December", "2027-06-20", "2026-12-18")] // 2027-12-18 is too far ahead
+    [InlineData("18th December", "2027-06-20", "2026-12-18")]
+    [InlineData("Monday 4th January", "2026-12-30", "2027-01-04")]
+    [InlineData("Wednesday 17th November", "2026-12-15", "2026-11-17")] // mistyped weekday: no jump to another year
+    [InlineData("Saturday 1st August", "2020-03-15", "2019-08-01")] // 2020-08-01 is over 90 days ahead
+    [InlineData("Thursday 1st January", "2026-12-15", "2026-01-01")] // the weekday picks 2026 over the later 2027
+    [InlineData("1st January", "2026-12-15", "2027-01-01")] // no weekday: the latest plausible date
+    [InlineData("Friday 1st January", "2026-12-15", "2027-01-01")]
+    [InlineData("29th February", "2027-06-01", "2028-02-29")] // the only valid year is too far ahead: closest wins
+    public void ParseTitleDate_YearlessDate_ChoosesThePlausibleYear(string title, string reference, string expected)
+    {
+        Assert.Equal(DateTime.Parse(expected, System.Globalization.CultureInfo.InvariantCulture),
+            MySchoolPortalService.ParseTitleDate(title, DateTime.Parse(reference, System.Globalization.CultureInfo.InvariantCulture)));
+    }
+
+    [Fact]
+    public void ParseTitleDate_MaxDaysAhead_IsNinetyDays()
+    {
+        Assert.Equal(90, MySchoolPortalService.MaxDaysAhead);
+        // Exactly 90 days ahead is still plausible; 91 is not (falls back to last year's)
+        var reference = new DateTime(2026, 10, 3); // +90 days = 2027-01-01
+        Assert.Equal(new DateTime(2027, 1, 1), MySchoolPortalService.ParseTitleDate("1st January", reference));
+        Assert.Equal(new DateTime(2026, 1, 1), MySchoolPortalService.ParseTitleDate("1st January", reference.AddDays(-1)));
+    }
+
+    // ---------- several date-like matches in one title ----------
+
+    [Theory]
+    [InlineData("Week 1 Dec – Friday 4th December", 2026, 12, 4)] // "1 Dec" doesn't qualify; the next one does
+    [InlineData("Unit 4 Dec, Friday 11th December", 2026, 12, 11)]
+    [InlineData("Monday 7th December to Friday 11th December", 2026, 12, 7)] // the first qualifying one wins
+    public void ParseTitleDate_TakesTheFirstQualifyingSpelledOutDate(string title, int year, int month, int day)
+    {
+        Assert.Equal(new DateTime(year, month, day), MySchoolPortalService.ParseTitleDate(title, Reference));
+    }
+
+    [Fact]
+    public void ParseTitleDate_NoQualifyingMatchAmongSeveral_ReturnsNull()
+    {
+        Assert.Null(MySchoolPortalService.ParseTitleDate("Week 1 Dec – Unit 4 Dec", Reference));
+    }
 }

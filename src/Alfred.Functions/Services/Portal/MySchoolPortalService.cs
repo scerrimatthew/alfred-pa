@@ -308,6 +308,10 @@ public partial class MySchoolPortalService : IMySchoolPortalService
             var text = CleanText(block);
             text = Regex.Replace(text, @"^\s*local_library\s*", "");
             text = Regex.Replace(text, @"\s*View\s*$", "");
+            // "View" is the row's button label: anything after the first one belongs to the next
+            // item ("Revision 1 View Sound 2.1 ay" → "Revision 1")
+            var cut = ViewButtonRegex().Match(text);
+            if (cut.Success && cut.Index > 0) text = text[..cut.Index];
             entries.Add(new PortalEntry(view.Groups[1].Value, course, text.Trim(), view.Groups[2].Value));
         }
         return entries;
@@ -323,11 +327,15 @@ public partial class MySchoolPortalService : IMySchoolPortalService
         return new PortalEntryContent(HtmlToText(html), links);
     }
 
-    // Title dates are written "14/12/2026", "30-11-2026", "HW 21/10/2026" …
-    internal static DateTime? ParseTitleDate(string title)
+    // Title dates are written "14/12/2026", "30-11-2026", "HW 21/10/2026" … or spelled out,
+    // as the Literacy notes do: "Friday 13th November", "Tuesday 15th December 2026". A
+    // spelled-out date without a year needs an ordinal or weekday; its year is the one, no more
+    // than MaxDaysAhead after referenceDate (Malta today by default), that matches the title's
+    // weekday — else the latest such — so December's "Monday 4th January" lands in the new year.
+    internal static DateTime? ParseTitleDate(string title, DateTime? referenceDate = null)
     {
         var m = TitleDateRegex().Match(title);
-        if (!m.Success) return null;
+        if (!m.Success) return ParseSpelledOutDate(title, referenceDate);
         try
         {
             var year = int.Parse(m.Groups[3].Value);
@@ -339,6 +347,78 @@ public partial class MySchoolPortalService : IMySchoolPortalService
             return null;
         }
     }
+
+    private static readonly string[] MonthNames =
+        ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
+
+    private static DateTime? ParseSpelledOutDate(string title, DateTime? referenceDate)
+    {
+        // The first match that qualifies wins ("Week 1 Dec – Friday 4th December" → 4 December)
+        foreach (Match m in SpelledOutDateRegex().Matches(title))
+        {
+            if (ResolveSpelledOutDate(m, referenceDate) is { } date) return date;
+        }
+        return null;
+    }
+
+    private static DateTime? ResolveSpelledOutDate(Match m, DateTime? referenceDate)
+    {
+        // Without a year, a bare "2 may"/"Unit 4 Dec" is too likely to be a count or a label:
+        // a yearless date needs an ordinal ("13th") or a weekday ("Friday 13 November"), as the
+        // Literacy notes' titles always have
+        if (!m.Groups["year"].Success && !m.Groups["ordinal"].Success && !m.Groups["weekday"].Success) return null;
+
+        var month = Array.FindIndex(MonthNames, n => n.StartsWith(m.Groups["month"].Value.ToLowerInvariant(), StringComparison.Ordinal)) + 1;
+        var day = int.Parse(m.Groups["day"].Value);
+        if (month < 1 || day < 1 || day > 31) return null;
+
+        if (m.Groups["year"].Success)
+        {
+            var year = int.Parse(m.Groups["year"].Value);
+            return day <= DateTime.DaysInMonth(year, month) ? new DateTime(year, month, day) : null;
+        }
+
+        var reference = (referenceDate ?? TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow,
+            TimeZoneInfo.FindSystemTimeZoneById("Europe/Malta")).DateTime).Date;
+        var candidates = new[] { reference.Year - 1, reference.Year, reference.Year + 1 }
+            .Where(y => day <= DateTime.DaysInMonth(y, month))
+            .Select(y => new DateTime(y, month, day))
+            .ToList();
+        if (candidates.Count == 0) return null;
+
+        // A school note dates at most a couple of months forward (December's "4th January"),
+        // never most of a year: only those dates are plausible
+        var plausible = candidates.Where(d => d <= reference.AddDays(MaxDaysAhead)).ToList();
+
+        // Among them, the title's weekday names the year when exactly one falls on it ("Friday
+        // 18th December" read in June 2027 is 2026's). A mistyped weekday ("Wednesday 17th
+        // November" — a Tuesday in 2026) matches none and falls through, never jumping a year
+        if (m.Groups["weekday"].Success && WeekdayOf(m.Groups["weekday"].Value) is { } weekday)
+        {
+            var matching = plausible.Where(d => d.DayOfWeek == weekday).ToList();
+            if (matching.Count == 1) return matching[0];
+        }
+
+        // Otherwise the most recent plausible date
+        return plausible.Count > 0
+            ? plausible.Max()
+            : candidates.OrderBy(d => Math.Abs((d - reference).TotalDays)).First();
+    }
+
+    // How far ahead of the run a yearless title date may land
+    internal const int MaxDaysAhead = 90;
+
+    private static DayOfWeek? WeekdayOf(string name) => name.ToLowerInvariant()[..3] switch
+    {
+        "mon" => DayOfWeek.Monday,
+        "tue" => DayOfWeek.Tuesday,
+        "wed" => DayOfWeek.Wednesday,
+        "thu" => DayOfWeek.Thursday,
+        "fri" => DayOfWeek.Friday,
+        "sat" => DayOfWeek.Saturday,
+        "sun" => DayOfWeek.Sunday,
+        _ => null,
+    };
 
     internal static string HtmlToText(string html)
     {
@@ -402,4 +482,13 @@ public partial class MySchoolPortalService : IMySchoolPortalService
 
     [GeneratedRegex(@"(?<!\d)(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{4}|\d{2})(?!\d)")]
     private static partial Regex TitleDateRegex();
+
+    // "13th November", "Friday 1st December 2026", "2 Oct 2026" — optional weekday, day (with optional
+    // ordinal), month name, optional year
+    [GeneratedRegex(@"(?:\b(?<weekday>mon|tues?|wed(?:nes)?|thu(?:rs)?|fri|sat(?:ur)?|sun)(?:day)?,?\s+)?(?<!\d)(?<day>\d{1,2})(?<ordinal>st|nd|rd|th)?\s+(?:of\s+)?(?<month>jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b(?:,?\s+(?<year>\d{4})(?!\d))?", RegexOptions.IgnoreCase)]
+    private static partial Regex SpelledOutDateRegex();
+
+    // A standalone "View" (the row's button label), not "Viewing"/"Review"
+    [GeneratedRegex(@"\s+\bView\b(?:\s|$)")]
+    private static partial Regex ViewButtonRegex();
 }

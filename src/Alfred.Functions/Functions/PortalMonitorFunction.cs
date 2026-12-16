@@ -229,7 +229,7 @@ public class PortalMonitorFunction
         // tell schedule") after the dated ones
         var batch = pending
             .OrderBy(e => IsFresh(e, todayMalta, state) && !alerted.Contains(e.ResourceId) ? 0 : 1)
-            .ThenBy(e => MySchoolPortalService.ParseTitleDate(e.Title) ?? DateTime.MaxValue)
+            .ThenBy(e => MySchoolPortalService.ParseTitleDate(e.Title, todayMalta) ?? DateTime.MaxValue)
             .Take(_options.MaxEntriesPerRun)
             .ToList();
         _logger.LogInformation("PortalMonitor: {Pending} new entries, processing {Batch}", pending.Count, batch.Count);
@@ -414,12 +414,17 @@ public class PortalMonitorFunction
     internal static bool IsBacklog(PortalEntry entry, PortalStateEntity state) =>
         !long.TryParse(entry.ResourceId, out var id) || id <= state.BaselineMaxResourceId;
 
-    // Fresh = worth alerting about: dated yesterday, today or tomorrow (a far-future date in
-    // an old entry's title is not news), or undated but new since the baseline
-    internal static bool IsFresh(PortalEntry entry, DateTime todayMalta, PortalStateEntity state) =>
-        MySchoolPortalService.ParseTitleDate(entry.Title) is { } date
-            ? date >= todayMalta.AddDays(-1) && date <= todayMalta.AddDays(1)
-            : !IsBacklog(entry, state);
+    // Fresh = worth alerting about. An entry new since the baseline is news unless its title
+    // dates it before yesterday: a Friday note "Monday 14th December" is exactly the alert that
+    // matters, but after an outage or a give-up retry, a note for a day already past is stale.
+    // A backlog entry is fresh only when its title dates it yesterday, today or tomorrow.
+    internal static bool IsFresh(PortalEntry entry, DateTime todayMalta, PortalStateEntity state)
+    {
+        var date = MySchoolPortalService.ParseTitleDate(entry.Title, todayMalta);
+        return !IsBacklog(entry, state)
+            ? date is not { } d || d >= todayMalta.AddDays(-1)
+            : date is { } b && b >= todayMalta.AddDays(-1) && b <= todayMalta.AddDays(1);
+    }
 
     private async Task ProcessEntryAsync(PortalSnapshot snapshot, PortalEntry entry, PortalStateEntity state,
         TimeZoneInfo maltaTz, DateTime todayMalta, DateTimeOffset now, bool alreadyAlerted, Action onAlerted,
@@ -431,7 +436,7 @@ public class PortalMonitorFunction
         // The entry's own date (in its title) is its "sent" date: the summarizer resolves
         // "tomorrow" etc. against it. Undated backlog entries have no knowable date, so
         // they're filed as old and their relative dates aren't trusted for the calendar
-        var titleDate = MySchoolPortalService.ParseTitleDate(entry.Title);
+        var titleDate = MySchoolPortalService.ParseTitleDate(entry.Title, todayMalta);
         var undatedBacklog = titleDate is null && IsBacklog(entry, state);
         var sentAt = titleDate is { } d
             ? new DateTimeOffset(d.AddHours(15), maltaTz.GetUtcOffset(d.AddHours(15)))
@@ -472,7 +477,8 @@ public class PortalMonitorFunction
         // old entries never show up as "today's"
         await _stateService.MarkEmailProcessedAsync(
             email.MessageId, email.Subject, email.SenderName, digest.TelegramMessage, digest.Homework,
-            digest.Category, threadId: null, processedAt: isFresh ? now : sentAt);
+            // never in the future, or a note titled for next week would sit in every digest until then
+            digest.Category, threadId: null, processedAt: isFresh || sentAt > now ? now : sentAt);
 
         _logger.LogInformation("PortalMonitor: processed {Course} / {Title}", entry.Course.Name, entry.Title);
     }

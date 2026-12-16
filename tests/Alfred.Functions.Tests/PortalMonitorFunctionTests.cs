@@ -332,8 +332,12 @@ public class PortalMonitorFunctionTests
     [InlineData("500", "13/12/2026 HW", true)] // yesterday — the date decides, not the id
     [InlineData("500", "14/12/2026", true)] // today
     [InlineData("500", "15/12/2026", true)] // tomorrow
-    [InlineData("2000", "12/12/2026", false)] // two days old
-    [InlineData("2000", "16/12/2026", false)] // a far date in a title isn't news
+    [InlineData("500", "12/12/2026", false)] // backlog two days old
+    [InlineData("500", "16/12/2026", false)] // backlog: a far date in an old entry's title isn't news
+    [InlineData("2000", "12/12/2026", false)] // new but dated before yesterday: not news
+    [InlineData("2000", "13/12/2026", true)] // new and dated exactly yesterday
+    [InlineData("2000", "16/12/2026", true)] // new since the baseline: any date from yesterday on
+    [InlineData("2000", "4/1/2027", true)] // three weeks ahead: no upper cap for new entries
     [InlineData("2000", "Class photo day", true)] // undated and new since the baseline
     [InlineData("500", "Show and tell schedule", false)] // undated backlog
     [InlineData("abc", "Show and tell schedule", false)] // non-numeric id counts as backlog
@@ -395,13 +399,14 @@ public class PortalMonitorFunctionTests
             Entry("900", "30-11-2026"),
             Entry("800", "5/10/2026 HW, Maths chapter 1 notes batch"),
             Entry("1002", "13/12/2026 HW"),
-            Entry("1003", "20/12/2026"), // new id, but dated well ahead → not fresh
+            Entry("1003", "20/12/2026"), // new id dated well ahead → still fresh (new is news)
+            Entry("950", "20/12/2026"), // backlog dated well ahead → not fresh
             Entry("400", "Reading list")); // undated backlog
 
         await Run(CreateFunction());
 
         Assert.Equal(
-            ["portal-1002", "portal-1001", "portal-1500", "portal-800", "portal-900", "portal-1003", "portal-500", "portal-400"],
+            ["portal-1002", "portal-1001", "portal-1003", "portal-1500", "portal-800", "portal-900", "portal-950", "portal-500", "portal-400"],
             _summarized.Select(e => e.MessageId));
     }
 
@@ -606,9 +611,9 @@ public class PortalMonitorFunctionTests
     }
 
     [Theory]
-    [InlineData("2000", "12/12/2026")] // two days old
-    [InlineData("2000", "5/10/2026 HW")]
-    [InlineData("2000", "16/12/2026")] // dated beyond tomorrow
+    [InlineData("900", "12/12/2026")] // backlog, two days old
+    [InlineData("900", "5/10/2026 HW")]
+    [InlineData("900", "16/12/2026")] // backlog dated beyond tomorrow
     [InlineData("500", "Show and tell schedule")] // undated backlog
     public async Task UrgentButNotFreshEntry_IsFiledQuietly(string id, string title)
     {
@@ -1737,5 +1742,158 @@ public class PortalMonitorFunctionTests
             result);
         Assert.DoesNotContain("2/10/2026", result); // the retried entry isn't in the give-up list
         Assert.Equal("2=1", Assert.Single(_saves).FailureCounts);
+    }
+
+    // ---------- spelled-out title dates (the Literacy notes) ----------
+
+    [Theory]
+    [InlineData("500", "Sunday 13th December", true)] // yesterday — the date decides, not the id
+    [InlineData("500", "Monday 14th December", true)] // today
+    [InlineData("500", "Tuesday 15th December", true)] // tomorrow
+    [InlineData("500", "Wednesday 16th December", false)] // backlog beyond tomorrow
+    [InlineData("500", "Friday 11th December", false)]
+    [InlineData("2000", "Wednesday 16th December", true)] // new since the baseline, dated ahead: fresh
+    [InlineData("2000", "Monday 4th January", true)] // three weeks ahead: still fresh
+    [InlineData("2000", "Sunday 13th December", true)] // new, exactly yesterday
+    [InlineData("2000", "Saturday 12th December", false)] // new, the day before yesterday
+    [InlineData("2000", "Friday 11th December", false)]
+    public void IsFresh_SpelledOutTitleDate_IsDatedAgainstToday(string id, string title, bool expected)
+    {
+        var state = new PortalStateEntity { BaselineMaxResourceId = BaselineMax };
+
+        Assert.Equal(expected, PortalMonitorFunction.IsFresh(Entry(id, title), new DateTime(2026, 12, 14), state));
+    }
+
+    [Fact]
+    public void IsFresh_YearlessTitleDate_IsResolvedAgainstTheGivenToday()
+    {
+        // A far-past "today" — nowhere near the wall clock — so only the passed date can make
+        // "Friday 1st January" tomorrow (2021-01-01) rather than some later year's
+        var state = new PortalStateEntity { BaselineMaxResourceId = BaselineMax };
+
+        // (backlog ids, so only the title date can make them fresh)
+        Assert.True(PortalMonitorFunction.IsFresh(Entry("500", "Friday 1st January"), new DateTime(2020, 12, 31), state));
+        Assert.False(PortalMonitorFunction.IsFresh(Entry("500", "Monday 4th January"), new DateTime(2020, 12, 31), state));
+    }
+
+    [Fact]
+    public async Task SpelledOutTomorrowEntry_AlertsAndIsSummarizedAsOf3pmOnItsDate()
+    {
+        GivenEntries(Entry("500", "Tuesday 15th December"));
+        _summarizer.SummarizeEmailAsync(Arg.Any<SchoolEmail>()).Returns(Digest("Bring a towel tomorrow", requiresImmediateAlert: true));
+
+        await Run(CreateFunction());
+
+        Assert.Equal(MaltaThreePm(2026, 12, 15), Assert.Single(_summarized).ReceivedDate);
+        await ReceivedMarkProcessed("portal-500", Now); // fresh: filed now, for the next digest
+        await _notifications.Received(1).SendAlertAsync(Arg.Is<string>(m => m.StartsWith("Bring a towel tomorrow")));
+    }
+
+    [Fact]
+    public async Task SpelledOutOldEntry_IsFiledQuietlyAndBackdatedTo3pmOnItsDate()
+    {
+        GivenEntries(Entry("900", "Friday 11th December"));
+        _summarizer.SummarizeEmailAsync(Arg.Any<SchoolEmail>()).Returns(Digest(requiresImmediateAlert: true));
+
+        await Run(CreateFunction());
+
+        Assert.Equal(MaltaThreePm(2026, 12, 11), Assert.Single(_summarized).ReceivedDate);
+        await ReceivedMarkProcessed("portal-900", MaltaThreePm(2026, 12, 11));
+        await _notifications.DidNotReceiveWithAnyArgs().SendAlertAsync(default!);
+    }
+
+    [Fact]
+    public async Task YearlessSpelledOutEntry_TakesItsYearFromTheRunsMaltaDate()
+    {
+        // 31 Dec 2020 run (far from the wall clock): "Friday 1st January" is tomorrow, 2021
+        var run = new DateTimeOffset(2020, 12, 31, 10, 20, 0, TimeSpan.Zero);
+        GivenEntries(Entry("500", "Friday 1st January"));
+        _summarizer.SummarizeEmailAsync(Arg.Any<SchoolEmail>()).Returns(Digest("PE kit", requiresImmediateAlert: true));
+
+        await Run(CreateFunction(now: run));
+
+        Assert.Equal(MaltaThreePm(2021, 1, 1), Assert.Single(_summarized).ReceivedDate);
+        await ReceivedMarkProcessed("portal-500", run);
+        await _notifications.Received(1).SendAlertAsync(Arg.Is<string>(m => m.StartsWith("PE kit")));
+    }
+
+    [Fact]
+    public async Task YearlessSpelledOutBacklog_IsOrderedByTheDateResolvedAgainstTheRun()
+    {
+        // Run on 15 Mar 2020: "Tuesday 10th December" is 2019-12-10 and comes before "Sunday 1st
+        // March" (2020-03-01). Read against December 2026 the order flips (2026-03-01, 2026-12-10).
+        GivenEntries(Entry("101", "Sunday 1st March"), Entry("102", "Tuesday 10th December"));
+
+        await Run(CreateFunction(now: new DateTimeOffset(2020, 3, 15, 10, 20, 0, TimeSpan.Zero), mutate: o => o.MaxEntriesPerRun = 1));
+
+        Assert.Equal(["portal-102"], _summarized.Select(e => e.MessageId));
+        await ReceivedMarkProcessed("portal-102", MaltaThreePm(2019, 12, 10));
+    }
+
+    // ---------- new entries are news whatever their date; filing time is never in the future ----------
+
+    [Fact]
+    public async Task NewEntryTitledForThreeDaysAhead_AlertsAndIsFiledNow()
+    {
+        // Friday 11 Dec: the teacher posts Monday's note
+        var friday = new DateTimeOffset(2026, 12, 11, 10, 20, 0, TimeSpan.Zero);
+        GivenEntries(Entry("1500", "Monday 14th December"));
+        _summarizer.SummarizeEmailAsync(Arg.Any<SchoolEmail>()).Returns(Digest("Bring a recorder on Monday", requiresImmediateAlert: true));
+
+        await Run(CreateFunction(now: friday));
+
+        await _notifications.Received(1).SendAlertAsync(Arg.Is<string>(m => m.StartsWith("Bring a recorder on Monday")));
+        Assert.Equal(MaltaThreePm(2026, 12, 14), Assert.Single(_summarized).ReceivedDate);
+        await ReceivedMarkProcessed("portal-1500", friday);
+    }
+
+    [Theory]
+    [InlineData("Wednesday 23rd December")]
+    [InlineData("23/12/2026")]
+    public async Task BacklogEntryDatedInTheFuture_IsFiledQuietlyAtNowNotItsFutureDate(string title)
+    {
+        var run = new DateTimeOffset(2026, 12, 15, 10, 20, 0, TimeSpan.Zero);
+        GivenEntries(Entry("900", title));
+        _summarizer.SummarizeEmailAsync(Arg.Any<SchoolEmail>()).Returns(Digest(requiresImmediateAlert: true));
+
+        await Run(CreateFunction(now: run));
+
+        await _notifications.DidNotReceiveWithAnyArgs().SendAlertAsync(default!);
+        Assert.Equal(MaltaThreePm(2026, 12, 23), Assert.Single(_summarized).ReceivedDate);
+        await ReceivedMarkProcessed("portal-900", run);
+    }
+
+    [Theory]
+    [InlineData("Friday 4th December", 4)]
+    [InlineData("4/12/2026", 4)]
+    [InlineData("Saturday 12th December", 12)] // the day before yesterday
+    public async Task NewEntryDatedBeforeYesterday_IsFiledQuietly(string title, int day)
+    {
+        // A new id with an old date (e.g. many old notes uploaded at once) must not storm the chat
+        GivenEntries(Entry("1500", title));
+        _summarizer.SummarizeEmailAsync(Arg.Any<SchoolEmail>()).Returns(Digest("Late reminder", requiresImmediateAlert: true));
+
+        await Run(CreateFunction());
+
+        await _notifications.DidNotReceiveWithAnyArgs().SendAlertAsync(default!);
+        Assert.Equal(MaltaThreePm(2026, 12, day), Assert.Single(_summarized).ReceivedDate);
+        await ReceivedMarkProcessed("portal-1500", MaltaThreePm(2026, 12, day)); // backdated to 15:00 on its own date
+    }
+
+    [Theory]
+    [InlineData("Sunday 13th December", 13)] // exactly yesterday
+    [InlineData("13/12/2026", 13)]
+    [InlineData("Monday 4th January", 4)] // three weeks ahead
+    public async Task NewEntryDatedFromYesterdayOn_AlertsAndIsFiledNow(string title, int day)
+    {
+        GivenEntries(Entry("1500", title));
+        _summarizer.SummarizeEmailAsync(Arg.Any<SchoolEmail>()).Returns(Digest("Heads up", requiresImmediateAlert: true));
+
+        await Run(CreateFunction());
+
+        await _notifications.Received(1).SendAlertAsync(Arg.Is<string>(m => m.StartsWith("Heads up")));
+        var expected = day == 4 ? MaltaThreePm(2027, 1, 4) : MaltaThreePm(2026, 12, day);
+        Assert.Equal(expected, Assert.Single(_summarized).ReceivedDate);
+        await ReceivedMarkProcessed("portal-1500", Now);
     }
 }
